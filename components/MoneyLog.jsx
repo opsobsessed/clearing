@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import { X, Download, Share2 } from "lucide-react";
+import { CALENDAR_MONTHS } from "../lib/months";
 
 /* The Money Log — shareable Instagram story images (1080×1920) drawn on a canvas in a hand-written
    notebook style, computed from the app's own data:
@@ -55,8 +56,18 @@ export function quoteFor(dateStr, custom = []) {
 }
 
 // ---------- data ----------
-export function buildSnapshot({ date, expenses, payments, incomes, oblig, sourceLabel, budget = 0, includeLoans = true, showIncome = true }) {
-  const month = date.slice(0, 7);
+// Count of days from `from` to `to` (both included) with no date in `spendDays`.
+function noSpendBetween(from, to, spendDays) {
+  let n = 0;
+  for (const d = new Date(from + "T00:00:00"), end = new Date(to + "T00:00:00"); d <= end; d.setDate(d.getDate() + 1)) if (!spendDays.has(localDate(d))) n++;
+  return n;
+}
+// Month label for the posts: "DECEMBER 2026 PAY MONTH" or "DECEMBER 2026".
+const monthTitle = (months, key) => (months.name(key) + (months.pay ? " pay month" : "")).toUpperCase();
+
+export function buildSnapshot({ date, expenses, payments, incomes, oblig, sourceLabel, budget = 0, includeLoans = true, showIncome = true, months = CALENDAR_MONTHS }) {
+  const monthKey = months.keyOf(date), mr = months.range(monthKey);
+  const soFar = (x) => !!x.date && x.date >= mr.start && x.date <= date;
   const net = (p) => (+p.amount || 0) - (+p.coversSpends || 0);
   const debtName = (id) => ((oblig || []).find(o => o.id === id) || {}).name || "a debt";
   const todayItems = [
@@ -64,10 +75,10 @@ export function buildSnapshot({ date, expenses, payments, incomes, oblig, source
     ...(expenses || []).filter(e => e.date === date).map(e => ({ label: e.cat || "Spending", note: e.note || "", amount: +e.amount || 0, cat: e.cat, notEveryday: !isEveryday(e) })),
     ...(payments || []).filter(p => p.date === date && net(p) > 0).map(p => ({ label: "Paid " + debtName(p.obligId).trim(), note: "", amount: net(p), cat: "Loan repayments" })),
   ].sort((a, b) => b.amount - a.amount);
-  const monthExp = (expenses || []).filter(e => (e.date || "").slice(0, 7) === month && e.date <= date && isEveryday(e));
+  const monthExp = (expenses || []).filter(e => soFar(e) && isEveryday(e));
   // Debt repayments are always shown, but kept separate from everyday spending: they'd otherwise
   // swamp the chart (a single loan closure can be lakhs) and hide where everyday money goes.
-  const monthPaid = (payments || []).filter(p => (p.date || "").slice(0, 7) === month && p.date <= date).reduce((s, p) => s + net(p), 0);
+  const monthPaid = (payments || []).filter(soFar).reduce((s, p) => s + net(p), 0);
   const todayPaid = (payments || []).filter(p => p.date === date).reduce((s, p) => s + net(p), 0);
   const byCat = {};
   monthExp.forEach(e => { const c = e.cat || "Other"; byCat[c] = (byCat[c] || 0) + (+e.amount || 0); });
@@ -96,7 +107,8 @@ export function buildSnapshot({ date, expenses, payments, incomes, oblig, source
       m[k] = m[k] || { label: k, cat: it.cat || it.label, count: 0, amount: 0 };
       m[k].count++; m[k].amount += it.amount; return m;
     }, {})).sort((a, b) => b.amount - a.amount),
-    noSpendDays: (() => { const days = new Set(monthExp.map(e => e.date)); let n = 0; for (let i = 1; i <= +date.slice(8, 10); i++) if (!days.has(`${month}-${String(i).padStart(2, "0")}`)) n++; return n; })(),
+    noSpendDays: noSpendBetween(mr.start, date, new Set(monthExp.map(e => e.date))),
+    monthLabel: monthTitle(months, monthKey),
   };
 }
 
@@ -233,7 +245,7 @@ export function drawMoneyLog(canvas, snap, { dayNumber, quote, hide = false, tit
   const L = 150, R = W - 70;
   const d = new Date(snap.date + "T00:00:00");
   const dateLabel = d.toLocaleDateString("en-IN", { weekday: "short", day: "2-digit", month: "short", year: "numeric" });
-  const monthLabel = d.toLocaleDateString("en-IN", { month: "long", year: "numeric" }).toUpperCase();
+  const monthLabel = snap.monthLabel || d.toLocaleDateString("en-IN", { month: "long", year: "numeric" }).toUpperCase();
   const dayStr = String(dayNumber).padStart(2, "0");
 
   // Instagram's profile bar covers roughly the top ~200px of a story and the reply field the
@@ -475,7 +487,7 @@ export function drawJarLog(canvas, s, { dayNumber, hide = false, handle = "@fina
 // starting line, today's repayment moves (never with names), what's next in the snowball, streaks,
 // and everyday spending reduced to one line.
 const TYPE_MOVE = { family: ["🤝", "Repaid family & friends"], regulated: ["🏦", "Loan payment"], payday: ["⚡", "Payday loan paid"] };
-export function buildClearingSnapshot({ date, expenses, payments, oblig, accounts, baseline, budget = 0, ffMonthly = 0 }) {
+export function buildClearingSnapshot({ date, expenses, payments, oblig, accounts, baseline, budget = 0, ffMonthly = 0, months = CALENDAR_MONTHS }) {
   // Credit cards are spending you pay off each month, not debt you're clearing — they're left out
   // of everything on this log (owed, cleared, moves, counts).
   const debts = (oblig || []).filter(o => !o.isCreditCard);
@@ -522,10 +534,11 @@ export function buildClearingSnapshot({ date, expenses, payments, oblig, account
   const total = debts.length, closed = total - open.length;
   const openLoans = open.filter(o => o.type !== "family" && !o.isCreditCard).length, // a card you pay off monthly isn't a debt to clear
     openFam = open.filter(o => o.type === "family").length;
-  const monthSpend = (expenses || []).filter(e => (e.date || "").slice(0, 7) === date.slice(0, 7) && e.date <= date && isEveryday(e)).reduce((t, e) => t + (+e.amount || 0), 0);
-  const monthKey = date.slice(0, 7);
-  const monthRepaid = debtPays.filter(p => (p.date || "").slice(0, 7) === monthKey && p.date <= date).reduce((t, p) => t + net(p), 0);
-  const monthClosed = debts.filter(o => (o.status === "closed" || o.status === "settled") && (o.closedAt || "").slice(0, 7) === monthKey && o.closedAt <= date).length;
+  const mStart = months.range(months.keyOf(date)).start;
+  const soFar = (d) => !!d && d >= mStart && d <= date;
+  const monthSpend = (expenses || []).filter(e => soFar(e.date) && isEveryday(e)).reduce((t, e) => t + (+e.amount || 0), 0);
+  const monthRepaid = debtPays.filter(p => soFar(p.date)).reduce((t, p) => t + net(p), 0);
+  const monthClosed = debts.filter(o => (o.status === "closed" || o.status === "settled") && soFar(o.closedAt)).length;
   return { date, owed, start, startDate: baseline && baseline.date, cleared, pct, moveList, monthRepaid, monthClosed, openLoans, openFam, noSpend, todaySpend, next, streak, noBorrowDays, total, closed, budget: +budget || 0, monthSpend };
 }
 const localDate = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -624,8 +637,9 @@ export function drawClearingLog(canvas, snap, { dayNumber, quote, hide = false }
 }
 
 // ---------- monthly wrap-up ----------
-export function buildMonthWrap({ month, today, expenses, payments, incomes, oblig, sourceLabel, includeLoans = true }) {
-  const inMonth = (x) => (x.date || "").slice(0, 7) === month;
+export function buildMonthWrap({ month, today, expenses, payments, incomes, oblig, sourceLabel, includeLoans = true, months = CALENDAR_MONTHS }) {
+  const mr = months.range(month), pr = months.range(months.shift(month, -1));
+  const inMonth = (x) => !!x.date && x.date >= mr.start && x.date <= mr.end;
   const exp = (expenses || []).filter(e => inMonth(e) && isEveryday(e));
   const loanRelated = (expenses || []).filter(e => inMonth(e) && !isEveryday(e)).reduce((s, e) => s + (+e.amount || 0), 0);
   const pays = (payments || []).filter(inMonth);
@@ -640,22 +654,19 @@ export function buildMonthWrap({ month, today, expenses, payments, incomes, obli
   (incomes || []).filter(inMonth).forEach(i => { const k = sourceLabel(i); bySource[k] = (bySource[k] || 0) + (+i.amount || 0); });
   const sources = Object.entries(bySource).map(([label, value]) => ({ label, value })).filter(x => x.value > 0).sort((a, b) => b.value - a.value);
   // Same basis as outTotal, for last month.
-  const [y, m] = month.split("-").map(Number);
-  const prev = `${m === 1 ? y - 1 : y}-${String(m === 1 ? 12 : m - 1).padStart(2, "0")}`;
-  const prevOut = (expenses || []).filter(e => (e.date || "").slice(0, 7) === prev && isEveryday(e)).reduce((s, e) => s + (+e.amount || 0), 0)
-;
+  const prevOut = (expenses || []).filter(e => e.date >= pr.start && e.date <= pr.end && isEveryday(e)).reduce((s, e) => s + (+e.amount || 0), 0);
   // No-spend days: days so far this month (or the whole month, if it's over) with no everyday spend logged.
-  const daysInMonth = new Date(y, m, 0).getDate();
-  const lastDay = today.slice(0, 7) === month ? +today.slice(8, 10) : daysInMonth;
-  const spendDays = new Set(exp.map(e => e.date));
-  let noSpend = 0;
-  for (let d = 1; d <= lastDay; d++) if (!spendDays.has(`${month}-${String(d).padStart(2, "0")}`)) noSpend++;
+  const complete = today > mr.end;
+  const lastDate = complete ? mr.end : today < mr.start ? mr.start : today;
+  const daysSoFar = Math.round((new Date(lastDate + "T00:00:00") - new Date(mr.start + "T00:00:00")) / 86400000) + 1;
+  const noSpend = noSpendBetween(mr.start, lastDate, new Set(exp.map(e => e.date)));
   return {
-    month, slices, sources, outTotal, outAll, loansPaid, noSpend, daysSoFar: lastDay,
-    debtsCleared: (oblig || []).filter(o => (o.status === "closed" || o.status === "settled") && (o.closedAt || "").slice(0, 7) === month).length,
+    month, slices, sources, outTotal, outAll, loansPaid, noSpend, daysSoFar,
+    debtsCleared: (oblig || []).filter(o => (o.status === "closed" || o.status === "settled") && inMonth({ date: o.closedAt })).length,
     inTotal: sources.reduce((s, x) => s + x.value, 0),
     vsLast: prevOut > 0 ? Math.round(((outTotal - prevOut) / prevOut) * 100) : null,
-    complete: lastDay === daysInMonth && today.slice(0, 7) !== month,
+    complete,
+    title: months.name(month), span: months.pay ? months.span(month, true) : "",
   };
 }
 
@@ -666,8 +677,10 @@ export function drawMonthWrap(canvas, wrap, { quote, hide = false }) {
   paper(ctx);
   const L = 150, R = W - 70, SAFE_BOTTOM = H - 250;
   const d = new Date(wrap.month + "-01T00:00:00");
-  const monthName = d.toLocaleDateString("en-IN", { month: "long", year: "numeric" });
-  const ty = header(ctx, L, R, "MONTH IN REVIEW", wrap.complete ? monthName : `${monthName} · so far (${wrap.daysSoFar} days)`, 190);
+  // A pay month shows its real dates, so "December" starting on 30 Nov makes sense to a viewer.
+  const monthName = wrap.title || d.toLocaleDateString("en-IN", { month: "long", year: "numeric" });
+  const sub = wrap.span ? `${monthName} · ${wrap.complete ? wrap.span : `${wrap.daysSoFar} days so far`}` : (wrap.complete ? monthName : `${monthName} · so far (${wrap.daysSoFar} days)`);
+  const ty = header(ctx, L, R, "MONTH IN REVIEW", sub, 190);
 
   // Money out | money in
   const colW = (R - L - 40) / 2, r1 = ty + 186, Rx = L + colW + 40;
@@ -718,16 +731,201 @@ export function drawMonthWrap(canvas, wrap, { quote, hide = false }) {
   footer(ctx, L, R, fy, d.toLocaleDateString("en-IN", { month: "short" }).toUpperCase() + " · WRAPPED");
 }
 
+// ---------- Road to Zero (the daily post) ----------
+// Built to be worth a follower's time, not just a tally: a countdown that carries the series, one
+// headline about today, every debt as a tile that fills in when it's cleared, and a lesson of the
+// day written advice-first. Never shows names, notes, investments or savings.
+
+// Advice-first lessons for the post (editable before sharing; your own are added to the rotation).
+export const LESSONS = [
+  "A payday loan's real price is the fee. ₹1,500 to borrow ₹10,000 for a month works out to about 180% a year.",
+  "Never take a new loan to repay an old one. That's how one loan turns into ten.",
+  "Write every debt down in one place: who, how much, when it's due. You can't clear what you won't look at.",
+  "Snowball: clear the smallest balance first. Every loan you close frees up a payment and gives you a win.",
+  "Avalanche: clear the highest interest rate first. It costs the least overall. Snowball is what keeps you going.",
+  "Pay your credit card in full. Paying only the minimum keeps interest running on almost everything you bought.",
+  "Processing fees come off the top. You get less than you borrowed, but you repay every rupee of it.",
+  "The EMI isn't the cost. Multiply it by the number of months and compare that with what actually reached you.",
+  "A settlement closes the loan, but your credit report can show it as 'settled', not 'closed'. Know the trade-off first.",
+  "Every time you close a loan, get the NOC and keep it. It's your proof if the loan ever shows up again.",
+  "Check your credit report after closing loans. Make sure each one actually shows as closed.",
+  "Recovery agents aren't allowed to threaten or harass you. Keep a record of every call and message.",
+  "Before you borrow from an app, check that it lends through an RBI-registered bank or NBFC.",
+  "A loan app that wants access to your contacts or photos is a red flag. Close it.",
+  "Call your lender before you miss a payment, not after. A revised plan is easier to get than a default is to fix.",
+  "When a loan closes, keep paying the same amount into the next debt. You were already living without it.",
+  "Move the debt money on salary day, before you can spend it.",
+  "Keep a small emergency fund while you repay. Without one, the next surprise becomes the next loan.",
+  "Track every rupee for a month. Most of us find one category quietly eating the salary.",
+  "₹150 a day doesn't feel like much. It's ₹4,500 a month and ₹54,000 a year.",
+  "Unsubscribe from sale emails and app notifications. You can't miss a sale you never hear about.",
+  "Wait 48 hours before buying any want over ₹1,000. Most of the urge is gone by then.",
+  "If you borrow for basics every month, the problem is the budget, not the month.",
+  "A raise should go to your debt before your lifestyle notices it.",
+  "A no-spend day isn't punishment. It's proof that you can.",
+  "Paying a little extra each month cuts both the time and the total interest.",
+  "Debt-free is a slow game. Measure it in months, not days.",
+  "Late payments fade from your credit history as you build a record of on-time ones. Start the record today.",
+  "Hiding a debt doesn't shrink it. Telling one trusted person often makes the plan easier to keep.",
+  "Write down why you want to be debt-free. Read it on the days you want to give up.",
+];
+export function lessonFor(dateStr, custom = []) {
+  const all = [...(custom || []), ...LESSONS];
+  const d = new Date(dateStr + "T00:00:00");
+  const dayOfYear = Math.floor((d - new Date(d.getFullYear(), 0, 0)) / 86400000);
+  return all[(dayOfYear + d.getFullYear()) % all.length];
+}
+
+export const ROAD_YEARS = 3;
+const addYears = (ds, n) => { const d = new Date(ds + "T00:00:00"); d.setFullYear(d.getFullYear() + n); return localDate(d); };
+const daysBetweenStr = (a, b) => Math.round((new Date(b + "T00:00:00") - new Date(a + "T00:00:00")) / 86400000);
+// "₹1.28 Cr", "₹62.6 L", "₹15,000"
+const short = (n) => { n = Math.round(+n || 0); return n >= 1e7 ? `₹${(n / 1e7).toFixed(2)} Cr` : n >= 1e5 ? `₹${(n / 1e5).toFixed(1)} L` : inr(n); };
+
+export function buildRoadSnapshot({ date, roadStart, jar = null, ...input }) {
+  const c = buildClearingSnapshot({ ...input, date });
+  const oblig = input.oblig || [];
+  const debts = oblig.filter(o => !o.isCreditCard);
+  const isDone = (o) => o.status === "closed" || o.status === "settled";
+  const closedToday = debts.filter(o => isDone(o) && o.closedAt === date);
+  // The next target, as on the Clear tab: anything pinned first, then the smallest balance.
+  const open = debts.filter(o => !isDone(o) && (+o.outstanding || 0) > 0).sort((a, b) => {
+    const pa = a.priority ?? null, pb = b.priority ?? null;
+    if (pa !== null || pb !== null) return (pa ?? Infinity) - (pb ?? Infinity);
+    return (+a.outstanding) - (+b.outstanding);
+  });
+  const start = roadStart || (input.baseline && input.baseline.date) || date;
+  const deadline = addYears(start, ROAD_YEARS);
+  const hist = ((jar && jar.history) || []).filter(h => h.date === date);
+  return {
+    ...c,
+    closedTodayCount: closedToday.length,
+    closedTodayType: closedToday[0] ? (closedToday[0].type === "family" ? "a family & friends loan" : closedToday[0].type === "payday" ? "a payday loan" : "a loan") : "",
+    repaidToday: c.moveList.reduce((t, m) => t + m.amount, 0),
+    repaidTypes: c.moveList.map(m => m.label),
+    tiles: { done: c.closed, open: open.length, total: c.closed + open.length },
+    roadStart: start, deadline,
+    daysLeft: Math.max(0, daysBetweenStr(date, deadline)),
+    roadDays: daysBetweenStr(start, deadline),
+    jarIn: hist.reduce((t, h) => t + (+h.amount || 0), 0),
+    perAction: jar ? +jar.perAction || 1 : 0,
+  };
+}
+
+export function drawRoadLog(canvas, s, { dayNumber, lesson, hide = false, handle = "@financiallyclueless.in" }) {
+  HIDE = hide;
+  canvas.width = W; canvas.height = H;
+  const ctx = canvas.getContext("2d");
+  jarBackground(ctx);
+  const L = 80, R = 1000;
+  const fmtN = (n) => new Intl.NumberFormat("en-IN").format(n);
+
+  // Series line
+  const d = new Date(s.date + "T00:00:00");
+  jt(ctx, "ROAD TO ZERO", L, 250, JM(32), J.GOLD, "left", null, 6);
+  jt(ctx, `DAY ${String(dayNumber).padStart(2, "0")} · ${d.toLocaleDateString("en-IN", { weekday: "short", day: "2-digit", month: "short" }).toUpperCase()}`, R, 250, JM(28), J.MUTED, "right", null, 4);
+  ctx.fillStyle = J.LINE; ctx.fillRect(L, 280, R - L, 2);
+
+  // The countdown
+  jt(ctx, "DAYS LEFT TO DEBT-FREE", L, 352, JM(28), J.MUTED, "left", null, 5);
+  jt(ctx, fmtN(s.daysLeft), L - 8, 560, JD(230), J.TXT, "left", 640);
+  const dl = new Date(s.deadline + "T00:00:00").toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" }).toUpperCase();
+  jt(ctx, "DEADLINE", R, 470, JM(24), J.MUTED, "right", null, 4);
+  jt(ctx, dl, R, 512, JM(30, 500), J.GOLD, "right", null, 2);
+  jt(ctx, `${s.roadDays ? Math.round((1 - s.daysLeft / s.roadDays) * 100) : 0}% OF THE ${ROAD_YEARS} YEARS USED`, R, 556, JM(22), J.MUTED, "right", null, 2);
+
+  // Today, in one headline
+  let head, sub;
+  if (s.closedTodayCount > 0) {
+    head = s.closedTodayCount > 1 ? `${s.closedTodayCount} debts gone today` : `Debt #${s.tiles.done} is gone`;
+    sub = s.closedTodayCount > 1 ? "Closed for good" : `Closed ${s.closedTodayType} for good`;
+  } else if (s.repaidToday > 0) {
+    head = HIDE ? "Paid toward my debt" : `${inr(s.repaidToday)} paid off`;
+    sub = s.repaidTypes.join(" + ");
+  } else if (s.noSpend) {
+    head = "No-spend day"; sub = "Nothing spent on everyday stuff";
+  } else {
+    head = "Held the line"; sub = HIDE ? "No new debt today" : `No new debt · ${inr(s.todaySpend)} everyday spend`;
+  }
+  const chips = [s.noSpend && (s.repaidToday > 0 || s.closedTodayCount > 0) ? "NO-SPEND DAY" : "", s.jarIn > 0 ? `+${inr(s.jarIn)} JAR` : ""].filter(Boolean);
+  roundRect(ctx, L, 610, R - L, 190, 28); ctx.fillStyle = J.SURF; ctx.fill();
+  jt(ctx, "TODAY", L + 36, 662, JM(26), J.GOLD, "left", null, 5);
+  let cx = R - 36;
+  chips.forEach(t => {
+    ctx.font = JM(22, 500); const w = ctx.measureText(t).width + 36;
+    roundRect(ctx, cx - w, 634, w, 40, 20); ctx.fillStyle = "rgba(111,211,154,.16)"; ctx.fill();
+    jt(ctx, t, cx - w / 2, 661, JM(22, 500), J.GREEN, "center", null, 2);
+    cx -= w + 12;
+  });
+  jt(ctx, head, L + 34, 742, JD(64), J.TXT, "left", R - L - 70);
+  jt(ctx, sub, L + 36, 782, JM(26), J.MUTED, "left", R - L - 72);
+
+  // Every debt as a tile: filled = cleared, gold = the next one, outline = still open.
+  const { done, open, total } = s.tiles;
+  jt(ctx, `${done} OF ${total} DEBTS CLEARED`, L, 862, JM(26, 500), J.TXT, "left", null, 4);
+  jt(ctx, `${open} TO GO`, R, 862, JM(26, 500), J.GOLD, "right", null, 4);
+  const gw = R - L, gh = 200, top = 890;
+  let size = 64, cols = 1, gap = 12;
+  for (; size >= 14; size -= 2) {
+    gap = Math.max(4, Math.round(size * 0.22));
+    cols = Math.max(1, Math.floor((gw + gap) / (size + gap)));
+    if (Math.ceil(total / cols) * (size + gap) - gap <= gh) break;
+  }
+  const rows = Math.ceil(total / cols);
+  for (let i = 0; i < total; i++) {
+    const x = L + (i % cols) * (size + gap), y = top + Math.floor(i / cols) * (size + gap);
+    const r = Math.max(3, size * 0.22);
+    roundRect(ctx, x, y, size, size, r);
+    if (i < done) { ctx.fillStyle = J.GREEN; ctx.fill(); }
+    else if (i === done) { ctx.fillStyle = J.GOLD; ctx.fill(); }
+    else { ctx.strokeStyle = "rgba(242,243,247,.32)"; ctx.lineWidth = 2.5; ctx.stroke(); }
+  }
+  let y = top + rows * (size + gap) - gap + 46;
+  // Rupee progress, one thin bar
+  const pct = Math.max(0, Math.min(100, s.pct));
+  roundRect(ctx, L, y, gw, 14, 7); ctx.fillStyle = J.LINE; ctx.fill();
+  if (pct > 0) { roundRect(ctx, L, y, Math.max(14, gw * pct / 100), 14, 7); ctx.fillStyle = J.GREEN; ctx.fill(); }
+  y += 52;
+  const pctLabel = (pct === 0 ? "0" : pct < 1 ? pct.toFixed(2) : pct < 10 ? pct.toFixed(1) : Math.round(pct)) + "%";
+  jt(ctx, HIDE ? `${pctLabel} OF THE TOTAL CLEARED` : `${pctLabel} CLEARED · ${short(s.owed)} TO GO`, L, y, JM(24), J.MUTED, "left", gw * 0.56, 2);
+  if (s.noBorrowDays != null) jt(ctx, `${fmtN(s.noBorrowDays)} DAYS NO NEW BORROWING`, R, y, JM(24), J.GREEN, "right", gw * 0.44, 2);
+
+  // Lesson of the day
+  const lt = (lesson || "").trim();
+  const ctaY = 1520;
+  if (lt) {
+    let fs = 44, lines;
+    for (; fs >= 30; fs -= 2) { ctx.font = JD(fs, 600); lines = wrapLines(ctx, lt, gw - 80, 99); if (lines.length <= 4) break; }
+    ctx.font = JD(fs, 600); lines = wrapLines(ctx, lt, gw - 80, 5);
+    const lh = fs * 1.22, ch = 96 + lines.length * lh;
+    const cy = Math.max(y + 40, ctaY - 34 - ch);
+    roundRect(ctx, L, cy, gw, ch, 28); ctx.fillStyle = "rgba(242,181,68,.10)"; ctx.fill();
+    ctx.fillStyle = J.GOLD; roundRect(ctx, L, cy, 10, ch, 5); ctx.fill();
+    jt(ctx, "TODAY'S LESSON", L + 40, cy + 54, JM(24, 500), J.GOLD, "left", null, 5);
+    lines.forEach((ln, i) => jt(ctx, ln, L + 40, cy + 54 + 22 + (i + 1) * lh - fs * 0.2, JD(fs, 600), J.TXT, "left"));
+  }
+
+  // Call to action + handle
+  roundRect(ctx, L, ctaY, gw, 84, 42); ctx.fillStyle = "rgba(242,181,68,.12)"; ctx.fill();
+  ctx.strokeStyle = J.GOLD; ctx.lineWidth = 3; roundRect(ctx, L, ctaY, gw, 84, 42); ctx.stroke();
+  const cta = s.perAction > 0 ? `Comment · Share · Save  →  ${inr(s.perAction)} each goes in my jar` : "Save this for your own road to zero";
+  jt(ctx, cta, (L + R) / 2, ctaY + 54, JD(34, 700), J.GOLD, "center", gw - 60);
+  if (handle) jt(ctx, handle, (L + R) / 2, ctaY + 136, JM(26), J.MUTED, "center", null, 2);
+}
+
 // ---------- modal ----------
 // Shared-state settings used here (all saved with the rest of the app's data, so they sync across devices):
 //   settings.logPosts[date]  = { day, quote: {q, a} }  — recorded when you share/save a daily post
 //   settings.quotes          = [{q, a}]                — your own quotes, added to the rotation
 //   settings.logReminder     = true/false              — evening email if today's log isn't posted
-export default function MoneyLogModal({ date, onDateChange, snapshotInput, suggestedDay, posts, customQuotes, onAddQuote, onPosted, reminder, onReminder, privateDefault = false, onPrivateChange, onClose, jar = null }) {
+export default function MoneyLogModal({ date, onDateChange, snapshotInput, suggestedDay, posts, customQuotes, onAddQuote, onPosted, reminder, onReminder, privateDefault = false, onPrivateChange, onClose, jar = null,
+  roadStart = "", onRoadStart, customLessons = [], onAddLesson }) {
   const canvasRef = useRef(null);
-  const [mode, setMode] = useState(jar ? "jar" : "clear");
+  // Road to Zero is the daily post; the older layouts stay available as tabs.
+  const [mode, setMode] = useState("road");
   const daily = mode !== "month";
-  const [month, setMonth] = useState(date.slice(0, 7));
+  const months = (snapshotInput && snapshotInput.months) || CALENDAR_MONTHS;
+  const [month, setMonth] = useState(months.keyOf(date));
   const [fontReady, setFontReady] = useState(false);
   const [url, setUrl] = useState(null);
   const [msg, setMsg] = useState("");
@@ -739,12 +937,14 @@ export default function MoneyLogModal({ date, onDateChange, snapshotInput, sugge
   const saved = (posts || {})[date];
   const [day, setDay] = useState(saved ? saved.day : suggestedDay);
   const [quote, setQuote] = useState(saved && saved.quote ? saved.quote : quoteFor(date, customQuotes));
+  const [lesson, setLesson] = useState(saved && saved.lesson ? saved.lesson : lessonFor(date, customLessons));
   const [shuffle, setShuffle] = useState(0);
   useEffect(() => {
     const p = (posts || {})[date];
     setDay(p ? p.day : suggestedDay);
     setQuote(p && p.quote ? p.quote : quoteFor(date, customQuotes));
-    setMonth(date.slice(0, 7));
+    setLesson(p && p.lesson ? p.lesson : lessonFor(date, customLessons));
+    setMonth(months.keyOf(date));
   }, [date]);
   useEffect(() => {
     let alive = true;
@@ -753,7 +953,8 @@ export default function MoneyLogModal({ date, onDateChange, snapshotInput, sugge
   }, []);
   useEffect(() => {
     if (!fontReady || !canvasRef.current) return;
-    if (mode === "jar") {
+    if (mode === "road") drawRoadLog(canvasRef.current, buildRoadSnapshot({ ...snapshotInput, date, roadStart, jar }), { dayNumber: +day || 1, lesson, hide });
+    else if (mode === "jar") {
       // Spent today is everyday spending only; repayments get their own "paid today" line.
       const snap = buildSnapshot({ ...snapshotInput, date, includeLoans: false, showIncome: false });
       const paidToday = (snapshotInput.payments || []).filter(p => p.date === date).reduce((t, p) => t + Math.max(0, (+p.amount || 0) - (+p.coversSpends || 0)), 0);
@@ -764,15 +965,20 @@ export default function MoneyLogModal({ date, onDateChange, snapshotInput, sugge
     else if (mode === "day") drawMoneyLog(canvasRef.current, buildSnapshot({ ...snapshotInput, date, includeLoans, showIncome }), { dayNumber: +day || 1, quote, hide });
     else drawMonthWrap(canvasRef.current, buildMonthWrap({ ...snapshotInput, month, today: date, includeLoans }), { quote, hide });
     setUrl(canvasRef.current.toDataURL("image/png"));
-  }, [fontReady, snapshotInput, date, day, quote, includeLoans, showIncome, hide, mode, month, jar]);
+  }, [fontReady, snapshotInput, date, day, quote, lesson, roadStart, includeLoans, showIncome, hide, mode, month, jar]);
 
   function nextQuote() {
     const all = [...(customQuotes || []), ...QUOTES];
     const i = all.findIndex(x => x.q === quote.q);
     setQuote(all[(i + 1 + shuffle) % all.length]); setShuffle(0);
   }
-  const fileName = mode === "jar" ? `jar-log-${date}.png` : mode === "month" ? `money-wrap-${month}.png` : `${mode === "clear" ? "clearing" : "money"}-log-${date}.png`;
-  const markPosted = () => { if (daily) onPosted(date, { day: +day || 1, quote }); };
+  function nextLesson() {
+    const all = [...(customLessons || []), ...LESSONS];
+    const i = all.indexOf(lesson);
+    setLesson(all[(i + 1) % all.length]);
+  }
+  const fileName = mode === "road" ? `road-to-zero-${date}.png` : mode === "jar" ? `jar-log-${date}.png` : mode === "month" ? `money-wrap-${month}.png` : `${mode === "clear" ? "clearing" : "money"}-log-${date}.png`;
+  const markPosted = () => { if (daily) onPosted(date, { day: +day || 1, quote, ...(mode === "road" ? { lesson } : {}) }); };
   const toBlob = () => new Promise(res => canvasRef.current.toBlob(res, "image/png"));
   async function share() {
     setMsg("");
@@ -795,7 +1001,7 @@ export default function MoneyLogModal({ date, onDateChange, snapshotInput, sugge
           <div style={{ fontWeight: 700 }}>The Money Log</div>
           <button className="ib" onClick={onClose} aria-label="Close"><X size={18} /></button>
         </div>
-        <div className="row" style={{ gap: 6 }}>{tab("clear", "Clearing")}{jar && tab("jar", "Jar")}{tab("day", "Spending")}{tab("month", "Month")}</div>
+        <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>{tab("road", "Road to Zero")}{tab("clear", "Clearing")}{jar && tab("jar", "Jar")}{tab("day", "Spending")}{tab("month", "Month")}</div>
         <canvas ref={canvasRef} style={{ display: "none" }} />
         {url ? (
           <div style={{ position: "relative" }}>
@@ -822,11 +1028,31 @@ export default function MoneyLogModal({ date, onDateChange, snapshotInput, sugge
             </div>
           ) : (
             <div><span className="lbl">Month</span>
-              <input className="in" type="month" value={month} onChange={e => e.target.value && setMonth(e.target.value)} /></div>
+              <input className="in" type="month" value={month} onChange={e => e.target.value && setMonth(e.target.value)} />
+              {months.pay && <div className="foot" style={{ marginTop: 4 }}>Pay month: {months.span(month, true)}</div>}</div>
           )}
           {daily && <div className="foot" style={{ marginTop: -4 }}>{saved ? `You posted this day as Day ${saved.day}.` : "Next day number counts up from your last post, so skipping a day doesn't break the count. Change it here if you need to."}</div>}
 
-          {mode !== "jar" && <div>
+          {mode === "road" && <div>
+            <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-end" }}>
+              <span className="lbl" style={{ margin: 0 }}>Today's lesson</span>
+              <button className="chip" onClick={nextLesson} style={{ cursor: "pointer", background: "transparent", border: "1px solid #ccc" }}>Another lesson ↻</button>
+            </div>
+            <textarea className="in" rows={3} maxLength={170} value={lesson} onChange={e => setLesson(e.target.value)} style={{ marginTop: 6, resize: "vertical", fontFamily: "inherit" }} />
+            <div className="row" style={{ justifyContent: "space-between", gap: 8, marginTop: 6 }}>
+              <span className="foot" style={{ margin: 0 }}>Lead with the takeaway; your own story can back it up in the caption.</span>
+              {lesson.trim() && !LESSONS.includes(lesson.trim()) && !(customLessons || []).includes(lesson.trim()) && onAddLesson && (
+                <button className="btn ghost" onClick={() => onAddLesson(lesson.trim())} style={{ padding: "8px 10px", fontSize: 12, whiteSpace: "nowrap" }}>Save to my lessons</button>
+              )}
+            </div>
+            <div className="row" style={{ gap: 8, marginTop: 10, alignItems: "flex-end" }}>
+              <div style={{ flex: 1 }}><span className="lbl">Road to Zero started on</span>
+                <input className="in" type="date" value={roadStart || (snapshotInput.baseline || {}).date || ""} onChange={e => e.target.value && onRoadStart && onRoadStart(e.target.value)} /></div>
+              <div className="foot" style={{ flex: 1, margin: 0 }}>The countdown runs {ROAD_YEARS} years from this date.</div>
+            </div>
+          </div>}
+
+          {mode !== "jar" && mode !== "road" && <div>
             <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-end" }}>
               <span className="lbl" style={{ margin: 0 }}>Quote of the day</span>
               <button className="chip" onClick={nextQuote} style={{ cursor: "pointer", background: "transparent", border: "1px solid #ccc" }}>Another quote ↻</button>
@@ -841,7 +1067,7 @@ export default function MoneyLogModal({ date, onDateChange, snapshotInput, sugge
           </div>}
 
           <label className="row" style={{ gap: 8, fontSize: 13, cursor: "pointer" }}>
-            <input type="checkbox" checked={!hide} onChange={e => setHide(!e.target.checked)} /> {mode === "jar" ? "Show spent and debt amounts (jar and invested amounts always show)" : "Show rupee amounts (notes are never shown)"}
+            <input type="checkbox" checked={!hide} onChange={e => setHide(!e.target.checked)} /> {mode === "jar" ? "Show spent and debt amounts (jar and invested amounts always show)" : mode === "road" ? "Show rupee amounts (names and notes are never shown)" : "Show rupee amounts (notes are never shown)"}
           </label>
           {mode === "day" && (
             <label className="row" style={{ gap: 8, fontSize: 13, cursor: "pointer" }}>
