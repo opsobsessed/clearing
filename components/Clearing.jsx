@@ -5,7 +5,7 @@ import MoneyLogModal, { isEveryday } from "./MoneyLog";
 import {
   Wallet, Landmark, PiggyBank, Users, Plus, Bell, BellRing, Trash2, Settings as SettingsIcon, Repeat,
   ArrowRightLeft, X, Zap, ShieldCheck, Heart, Check, Download, Upload, ArrowDownUp,
-  ChevronDown, ChevronUp, AlertTriangle, Camera
+  ChevronDown, ChevronUp, AlertTriangle, Camera, ChevronLeft, ChevronRight, CalendarDays
 } from "lucide-react";
 
 /* Clearing — money in hand, where it goes, what's due next,
@@ -204,6 +204,7 @@ const fmtMonthYear = (d) => d ? d.toLocaleDateString("en-IN", { month: "short", 
 // Shared by the Spending and Activity charts: four selectable windows, each measured
 // from its start up to right now (so "week" is Mon-through-today, not a fixed 7 days).
 const PERIODS = [["day", "Day"], ["week", "Week"], ["month", "Month"], ["year", "Year"]];
+const LOAN_RELATED = "Loan Related";
 function periodStart(period) {
   const now = new Date();
   if (period === "day") return new Date(now.getFullYear(), now.getMonth(), now.getDate());
@@ -216,6 +217,35 @@ function periodStart(period) {
   return new Date(now.getFullYear(), now.getMonth(), 1);
 }
 function inPeriod(dateStr, period) { return new Date(dateStr) >= periodStart(period); }
+// The day / week (Mon–Sun) / month / year containing `anchor`, as inclusive "YYYY-MM-DD" dates.
+function periodRange(period, anchor) {
+  const d = new Date(anchor + "T00:00:00"), y = d.getFullYear(), m = d.getMonth();
+  if (period === "day") return { start: anchor, end: anchor };
+  if (period === "week") { const start = localDay(new Date(y, m, d.getDate() - (d.getDay() + 6) % 7)); return { start, end: addDaysStr(start, 6) }; }
+  if (period === "year") return { start: `${y}-01-01`, end: `${y}-12-31` };
+  return { start: localDay(new Date(y, m, 1)), end: localDay(new Date(y, m + 1, 0)) };
+}
+// Moves `anchor` back (n < 0) or forward by n days / weeks / months / years.
+function shiftPeriod(period, anchor, n) {
+  if (period === "day") return addDaysStr(anchor, n);
+  if (period === "week") return addDaysStr(anchor, 7 * n);
+  const d = new Date(anchor + "T00:00:00");
+  return period === "year" ? localDay(new Date(d.getFullYear() + n, 0, 1)) : localDay(new Date(d.getFullYear(), d.getMonth() + n, 1));
+}
+// "Wed, 2 Dec", "23 – 29 Nov", "November 2026", "2026". The year is added when it isn't this year,
+// or always when `withYear` is set (for file names and CSV headings).
+function periodName(period, { start, end }, withYear = false) {
+  const fmt = (s, o) => new Date(s + "T00:00:00").toLocaleDateString("en-IN", o);
+  const yr = (s) => (withYear || s.slice(0, 4) !== localDay().slice(0, 4) ? { year: "numeric" } : {});
+  if (period === "day") return fmt(start, { weekday: "short", day: "numeric", month: "short", ...yr(start) });
+  if (period === "week") {
+    const crossesYear = start.slice(0, 4) !== end.slice(0, 4);
+    const startOpts = start.slice(0, 7) === end.slice(0, 7) ? { day: "numeric" } : { day: "numeric", month: "short", ...(crossesYear ? { year: "numeric" } : {}) };
+    return `${fmt(start, startOpts)} – ${fmt(end, { day: "numeric", month: "short", ...yr(end) })}`;
+  }
+  if (period === "year") return start.slice(0, 4);
+  return fmt(start, { month: "long", year: "numeric" });
+}
 const CHART_PALETTE = ["#1F4D46", "#C38A2E", "#C4553D", "#3E8DA0", "#8BA356", "#B5698A", "#7C6650", "#4F6D93", "#D0A86A", "#A59E93"];
 
 /* Avalanche = highest APR first (least total interest). Snowball = smallest balance first (fastest early wins).
@@ -1854,7 +1884,11 @@ function Pill({ on, onClick, children, color = C.primary }) {
    MONEY TAB — spending, repayments and income in one place
    ================================================================================================ */
 function MoneyTab({ expenses, setExpenses, payments, incomes, setIncomes, oblig, setOblig, accounts, setAccounts, settings, setSettings, setTab }) {
-  const [period, setPeriod] = useState("month");
+  const [period, setPeriodRaw] = useState("month");
+  // Any day inside the period being looked at; the breakdown, the list and the CSV all follow it.
+  const [anchor, setAnchorRaw] = useState(localDay());
+  const [showAllCats, setShowAllCats] = useState(false);
+  const pickRef = useRef(null);
   const [withRepay, setWithRepay] = useState(false);
   const [filter, setFilter] = useState("all"); // all | spent | repay | in
   const [catFilter, setCatFilter] = useState(null);
@@ -1881,24 +1915,47 @@ function MoneyTab({ expenses, setExpenses, payments, incomes, setIncomes, oblig,
   const trend = lastSpend > 0 ? Math.round(((monthSpend - lastSpend) / lastSpend) * 100) : null;
   const budget = +settings.budget || 0;
 
-  // Breakdown for the chosen period: spending categories + repayments as one slice.
-  const pExp = expenses.filter(e => inPeriod(e.date, period) && isEveryday(e));
-  const pPaid = sum(payments.filter(p => inPeriod(p.date, period)), netPaid);
-  const pLoanRelated = sum(expenses.filter(e => inPeriod(e.date, period) && !isEveryday(e)), e => e.amount);
+  // The period being looked at (a particular day, week, month or year).
+  const today = localDay();
+  const range = periodRange(period, anchor);
+  const inRange = (d) => !!d && d >= range.start && d <= range.end;
+  const isCurrent = inRange(today);
+  const relName = period === "day"
+    ? (range.start === today ? "Today" : range.start === addDaysStr(today, -1) ? "Yesterday" : "")
+    : isCurrent ? { week: "This week", month: "This month", year: "This year" }[period] : "";
+  const rangeName = periodName(period, range);
+  const resetList = () => { setDays(7); setShowAllCats(false); };
+  const setPeriod = (p) => { setPeriodRaw(p); resetList(); };
+  const setAnchor = (d) => { if (d) { setAnchorRaw(d > today ? today : d); resetList(); } };
+  const openPicker = () => {
+    const el = pickRef.current; if (!el) return;
+    try { el.showPicker(); } catch { el.focus(); el.click(); }
+  };
+
+  // Breakdown for the chosen period: spending categories, plus repayments when "Include them" is on.
+  const pExp = expenses.filter(e => inRange(e.date) && isEveryday(e));
+  const pSpend = sum(pExp, e => e.amount);
+  const pPaid = sum(payments.filter(p => inRange(p.date)), netPaid);
+  const pLoanRelated = sum(expenses.filter(e => inRange(e.date) && !isEveryday(e)), e => e.amount);
+  const pIn = sum(incomes.filter(i => inRange(i.date)), i => i.amount);
   const byCat = [
     ...[...new Set(pExp.map(e => e.cat || "Other"))].map(c => ({ c, total: sum(pExp.filter(e => (e.cat || "Other") === c), e => e.amount) })),
     ...(withRepay && pPaid > 0 ? [{ c: "Loan repayments", total: pPaid, isLoan: true }] : []),
-    ...(withRepay && pLoanRelated > 0 ? [{ c: "Loan Related", total: pLoanRelated, isLoan: true }] : []),
+    ...(withRepay && pLoanRelated > 0 ? [{ c: LOAN_RELATED, total: pLoanRelated, isLoan: true }] : []),
   ].filter(x => x.total > 0).sort((a, b) => b.total - a.total).map((x, i) => ({ ...x, color: x.isLoan ? C.violet : CHART_PALETTE[i % CHART_PALETTE.length] }));
   const pTotal = sum(byCat, x => x.total);
+  const pct = (v) => { const p = pTotal > 0 ? (v / pTotal) * 100 : 0; return p > 0 && p < 1 ? "<1" : String(Math.round(p)); };
+  // The Loan Related slice matches every not-everyday spend, whatever its exact spelling.
+  const matchesCat = (it) => !catFilter || (catFilter === LOAN_RELATED ? it.kind === "expense" && !isEveryday(it.item) : it.cat === catFilter);
 
   // Unified list
   const items = [
     ...expenses.map(e => ({ kind: "expense", id: e.id, date: e.date, amount: +e.amount || 0, label: e.cat || "Spending", sub: [e.note, e.cardId ? "💳 " + (nameOf(e.cardId, oblig).trim() || "Credit card") : nameOf(e.accountId, accounts)].filter(Boolean).join(" · "), item: e, cat: e.cat })),
     ...payments.map(p => ({ kind: "repay", id: p.id, date: p.date, amount: +p.amount || 0, label: "Paid " + (nameOf(p.obligId, oblig).trim() || "a debt"), sub: [p.coversSpends ? inr(p.coversSpends) + " of it covers card spends already counted" : "", p.note, nameOf(p.accountId, accounts)].filter(Boolean).join(" · "), item: p, cat: "Loan repayments" })),
     ...incomes.map(i => ({ kind: "income", id: i.id, date: i.date, amount: +i.amount || 0, label: incomeSourceLabel(i), sub: [i.note, nameOf(i.accountId, accounts)].filter(Boolean).join(" · "), item: i })),
-  ].filter(it => filter === "all" || (filter === "spent" && it.kind === "expense") || (filter === "repay" && it.kind === "repay") || (filter === "in" && it.kind === "income"))
-    .filter(it => !catFilter || it.cat === catFilter)
+  ].filter(it => inRange(it.date))
+    .filter(it => filter === "all" || (filter === "spent" && it.kind === "expense") || (filter === "repay" && it.kind === "repay") || (filter === "in" && it.kind === "income"))
+    .filter(matchesCat)
     .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
   const groups = [];
   items.forEach(it => { const g = groups.find(x => x.date === it.date); if (g) g.rows.push(it); else groups.push({ date: it.date, rows: [it] }); });
@@ -1915,27 +1972,32 @@ function MoneyTab({ expenses, setExpenses, payments, incomes, setIncomes, oblig,
     return { via: acc.name.trim(), method: acc.isCash ? "Cash" : "Account" };
   }
 
-  function downloadMonth() {
+  // Downloads everything in the period being looked at: each entry, then totals, spending by
+  // category, how it was paid and (for a current period) card bills still to repay.
+  function downloadPeriod() {
+    const title = periodName(period, range, true);
     const rows = [];
     const byVia = {};
     const tally = (v, key, amt) => {
       byVia[v.via] = byVia[v.via] || { via: v.via, method: v.method, spent: 0, repaid: 0, cardBill: 0 };
       byVia[v.via][key] += +amt || 0;
     };
-    expenses.filter(e => inMonth(e, monthKey)).forEach(e => {
+    let cardBills = 0;
+    expenses.filter(e => inRange(e.date)).forEach(e => {
       const v = viaOf(e.accountId, e.cardId);
       rows.push([e.date, e.cardId ? "Spent on card" : "Spent", e.cat || "Other", e.amount, v.via, v.method, e.note || ""]);
       tally(v, "spent", e.amount);
     });
-    payments.filter(p => inMonth(p, monthKey)).forEach(p => {
+    payments.filter(p => inRange(p.date)).forEach(p => {
       const debt = oblig.find(o => o.id === p.obligId);
       const isCard = !!(debt && debt.isCreditCard);
       const v = viaOf(p.accountId);
       const note = [p.note, p.coversSpends ? `${inr(p.coversSpends)} of this pays off card spends already listed` : ""].filter(Boolean).join(" · ");
       rows.push([p.date, isCard ? "Card bill paid" : "Repayment", nameOf(p.obligId, oblig).trim() || "a debt", p.amount, v.via, v.method, note]);
       tally(v, isCard ? "cardBill" : "repaid", p.amount);
+      if (isCard) cardBills += +p.amount || 0;
     });
-    incomes.filter(i => inMonth(i, monthKey)).forEach(i => {
+    incomes.filter(i => inRange(i.date)).forEach(i => {
       const v = viaOf(i.accountId);
       rows.push([i.date, "In", incomeSourceLabel(i), i.amount, v.via, v.method, i.note || ""]);
     });
@@ -1944,15 +2006,33 @@ function MoneyTab({ expenses, setExpenses, payments, incomes, setIncomes, oblig,
     const summary = Object.values(byVia)
       .sort((a, b) => (b.spent + b.repaid + b.cardBill) - (a.spent + a.repaid + a.cardBill))
       .map(s => [s.via, s.method, s.spent, s.repaid, s.cardBill]);
-    const cardsOwed = oblig
+    // Card bills owed are a today figure, so they only belong in a download that includes today.
+    const cardsOwed = !isCurrent ? [] : oblig
       .filter(o => o.isCreditCard && o.status !== "closed" && o.status !== "settled" && (+o.outstanding || 0) > 0)
       .map(o => [o.name.trim(), +o.outstanding || 0, cardDueDate(o, payments) || ""]);
+    const catRows = [...new Set(pExp.map(e => e.cat || "Other"))]
+      .map(c => { const list = pExp.filter(e => (e.cat || "Other") === c); return { c, total: sum(list, e => e.amount), n: list.length }; })
+      .sort((a, b) => b.total - a.total)
+      .map(x => [x.c, x.total, pSpend > 0 ? Math.round((x.total / pSpend) * 1000) / 10 + "%" : "", x.n]);
+    const loanRelatedCount = expenses.filter(e => inRange(e.date) && !isEveryday(e)).length;
 
     const out = [
       ["Date", "Type", "Category / Debt / Source", "Amount", "Paid via (or received in)", "Method", "Note"],
       ...rows,
       [],
-      ["How you paid this month"],
+      [`Totals — ${title}`],
+      ["Everyday spending", pSpend],
+      ...(pLoanRelated > 0 ? [["Loan Related (not everyday spending)", pLoanRelated]] : []),
+      ["Debt repaid (not counting card spends already listed)", pPaid],
+      ...(cardBills > 0 ? [["Card bills paid (those card spends are already in everyday spending)", cardBills]] : []),
+      ["Came in", pIn],
+      [],
+      [`Everyday spending by category — ${title}`],
+      ["Category", "Amount", "Share", "Entries"],
+      ...catRows,
+      ...(pLoanRelated > 0 ? [["Loan Related (not counted above)", pLoanRelated, "", loanRelatedCount]] : []),
+      [],
+      [`How you paid — ${title}`],
       ["Paid via", "Method", "Spent", "Loan repayments", "Card bills paid"],
       ...summary,
       ...(cardsOwed.length ? [
@@ -1965,7 +2045,8 @@ function MoneyTab({ expenses, setExpenses, payments, incomes, setIncomes, oblig,
     ];
     // The leading BOM makes Excel read ₹ and other non-English text correctly.
     const csv = "﻿" + out.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(",")).join("\n");
-    const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" })); a.download = `clearing-${monthKey}.csv`; a.click();
+    const fileKey = period === "day" ? range.start : period === "week" ? `week-of-${range.start}` : period === "year" ? range.start.slice(0, 4) : range.start.slice(0, 7);
+    const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" })); a.download = `clearing-${fileKey}.csv`; a.click();
   }
 
   return (
@@ -2007,21 +2088,43 @@ function MoneyTab({ expenses, setExpenses, payments, incomes, setIncomes, oblig,
       </div>
 
       <div className="card">
-        <div className="row" style={{ justifyContent: "space-between", marginBottom: 12, gap: 8, flexWrap: "wrap" }}>
+        <div className="row" style={{ justifyContent: "space-between", marginBottom: 10, gap: 8, flexWrap: "wrap" }}>
           <div className="hd" style={{ fontWeight: 600, fontSize: 16, whiteSpace: "nowrap" }}>Where it went</div>
           <Seg options={PERIODS} value={period} onChange={setPeriod} />
         </div>
-        {byCat.length === 0 ? <Empty>{pPaid > 0 ? "No everyday spending in this period." : "Nothing out in this period yet."}</Empty> : (
+        {/* Step back and forward, or tap the name to jump to any date. */}
+        <div className="row" style={{ justifyContent: "space-between", gap: 6, marginBottom: 4 }}>
+          <button className="ib" onClick={() => setAnchor(shiftPeriod(period, anchor, -1))} aria-label={"Previous " + period}><ChevronLeft size={20} /></button>
+          <span style={{ position: "relative", flex: 1, minWidth: 0, textAlign: "center" }}>
+            <button className="link" onClick={openPicker} style={{ justifyContent: "center", width: "100%", color: C.text, fontSize: 14.5 }}>
+              <CalendarDays size={15} color={C.muted} />
+              <span style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{[relName, rangeName].filter(Boolean).join(" · ")}</span>
+            </button>
+            <input ref={pickRef} type="date" max={today} value={anchor} onChange={e => setAnchor(e.target.value)}
+              tabIndex={-1} aria-hidden="true" style={{ position: "absolute", left: "50%", bottom: 0, width: 1, height: 1, opacity: 0, pointerEvents: "none", border: 0, padding: 0 }} />
+          </span>
+          <button className="ib" onClick={() => setAnchor(shiftPeriod(period, anchor, 1))} disabled={isCurrent || range.end >= today} aria-label={"Next " + period}
+            style={{ opacity: isCurrent || range.end >= today ? 0.3 : 1 }}><ChevronRight size={20} /></button>
+        </div>
+        <div className="sub" style={{ textAlign: "center", marginBottom: 12 }}>
+          Spent {inr(pSpend)}{pPaid > 0 ? ` · Repaid ${inr(pPaid)}` : ""}{pIn > 0 ? ` · In ${inr(pIn)}` : ""}
+          {!isCurrent && <> · <button className="link" onClick={() => setAnchor(today)}>Back to now</button></>}
+        </div>
+        {byCat.length === 0 ? <Empty>{pPaid > 0 || pLoanRelated > 0 ? "No everyday spending in this period." : "Nothing spent in this period."}</Empty> : (
           <div className="row" style={{ gap: 16, alignItems: "flex-start" }}>
-            <PieChart slices={byCat.map(x => ({ value: x.total, color: x.color }))} size={112} centerLabel={inr(pTotal)} centerSub={PERIODS.find(p => p[0] === period)[1]} />
-            <div style={{ flex: 1, display: "grid", gap: 2 }}>
-              {byCat.slice(0, 8).map(x => (
+            <PieChart slices={byCat.map(x => ({ value: x.total, color: x.color }))} size={112} centerLabel={inr(pTotal)} centerSub={withRepay ? "out" : "spent"} />
+            <div style={{ flex: 1, minWidth: 0, display: "grid", gap: 2 }}>
+              {(showAllCats ? byCat : byCat.slice(0, 8)).map(x => (
                 <button key={x.c} className="legend" onClick={() => { setCatFilter(catFilter === x.c ? null : x.c); if (x.isLoan) setFilter("all"); }} style={catFilter === x.c ? { background: C.surface2 } : undefined}>
-                  <span className="row" style={{ gap: 7 }}><span className="dot" style={{ background: x.color, margin: 0 }} />{x.c}</span>
-                  <span className="num" style={{ fontSize: 13 }}>{(() => { const pc = (x.total / pTotal) * 100; return pc > 0 && pc < 1 ? "<1" : Math.round(pc); })()}%</span>
+                  <span className="row" style={{ gap: 7, minWidth: 0 }}><span className="dot" style={{ background: x.color, margin: 0, flexShrink: 0 }} /><span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{x.c}</span></span>
+                  <span className="num" style={{ fontSize: 13, whiteSpace: "nowrap" }}>{inr(x.total)} <span style={{ color: C.faint }}>· {pct(x.total)}%</span></span>
                 </button>
               ))}
-              {byCat.length > 8 && <div className="sub" style={{ paddingLeft: 8 }}>+ {byCat.length - 8} more</div>}
+              {byCat.length > 8 && (
+                <button className="link" onClick={() => setShowAllCats(v => !v)} style={{ paddingLeft: 8, marginTop: 2 }}>
+                  {showAllCats ? "Show fewer" : `Show all ${byCat.length} categories`}
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -2031,6 +2134,9 @@ function MoneyTab({ expenses, setExpenses, payments, incomes, setIncomes, oblig,
             <button className="link" onClick={() => setWithRepay(v => !v)}>{withRepay ? "Show everyday only" : "Include them"}</button>
           </div>
         )}
+        <div className="row" style={{ justifyContent: "flex-end", marginTop: 12, paddingTop: 10, borderTop: "1px solid " + C.line }}>
+          <button className="link" onClick={downloadPeriod}><Download size={13} /> Download {rangeName} as CSV</button>
+        </div>
       </div>
 
       <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
@@ -2038,7 +2144,7 @@ function MoneyTab({ expenses, setExpenses, payments, incomes, setIncomes, oblig,
         {catFilter && <Pill on onClick={() => setCatFilter(null)} color={C.text}>{catFilter} ✕</Pill>}
       </div>
 
-      {shown.length === 0 ? <div className="card"><Empty>Nothing here yet. Tap + to log something.</Empty></div> : shown.map(g => {
+      {shown.length === 0 ? <div className="card"><Empty>{catFilter ? `No ${catFilter} entries in ${rangeName}.` : isCurrent ? "Nothing logged yet in this period. Tap + to log something." : `Nothing logged in ${rangeName}.`}</Empty></div> : shown.map(g => {
         const out = sum(g.rows.filter(r => r.kind !== "income"), r => r.amount);
         const inn = sum(g.rows.filter(r => r.kind === "income"), r => r.amount);
         return (
@@ -2062,7 +2168,7 @@ function MoneyTab({ expenses, setExpenses, payments, incomes, setIncomes, oblig,
       {groups.length > days && <button className="btn ghost" onClick={() => setDays(d => d + 14)} style={{ justifyContent: "center" }}>Show more</button>}
       <div className="row" style={{ justifyContent: "space-between" }}>
         <button className="link" onClick={() => setManaging(true)}>Manage categories</button>
-        <button className="link" onClick={downloadMonth}><Download size={13} /> This month as CSV</button>
+        <button className="link" onClick={downloadPeriod}><Download size={13} /> {rangeName} as CSV</button>
       </div>
       <div className="foot">Tap any entry to fix it. Repayments open on the Clear tab, where undoing one also restores the debt.</div>
 
