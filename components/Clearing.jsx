@@ -2,10 +2,11 @@
 import { supabase } from "../lib/supabaseClient";
 import { useState, useEffect, useMemo, useRef } from "react";
 import MoneyLogModal, { isEveryday } from "./MoneyLog";
+import { makeMonths, CALENDAR_MONTHS } from "../lib/months";
 import {
   Wallet, Landmark, PiggyBank, Users, Plus, Bell, BellRing, Trash2, Settings as SettingsIcon, Repeat,
   ArrowRightLeft, X, Zap, ShieldCheck, Heart, Check, Download, Upload, ArrowDownUp,
-  ChevronDown, ChevronUp, AlertTriangle, Camera
+  ChevronDown, ChevronUp, AlertTriangle, Camera, ChevronLeft, ChevronRight, CalendarDays
 } from "lucide-react";
 
 /* Clearing — money in hand, where it goes, what's due next,
@@ -171,6 +172,12 @@ function cardDueDate(o, payments) {
   }
   return null;
 }
+// Balances drift when something isn't logged, so each account remembers when it was last checked
+// against the bank (Update balance, or "Matches my bank"). Cash and funds aren't nagged about.
+const BALANCE_STALE_DAYS = 7;
+const checkedAgo = (a) => (a && a.checkedOn ? Math.max(0, Math.round((new Date(localDay() + "T00:00:00") - new Date(a.checkedOn + "T00:00:00")) / 86400000)) : null);
+const checkedText = (a) => { const n = checkedAgo(a); return n === null ? "Not checked against your bank yet" : n === 0 ? "Checked against your bank today" : `Checked against your bank ${n === 1 ? "yesterday" : n + " days ago"}`; };
+const needsCheck = (a) => !a.isCash && a.purpose !== "grow" && (checkedAgo(a) === null || checkedAgo(a) >= BALANCE_STALE_DAYS);
 const daysBetween = (a, b) => Math.round((new Date(b + "T00:00:00") - new Date(a + "T00:00:00")) / 86400000);
 // What a due date asks you to pay: a card's whole bill (everything spent on it), otherwise the monthly amount.
 const dueAmount = (o) => o.isCreditCard ? (+o.outstanding || 0) : (+o.monthly || 0);
@@ -204,6 +211,7 @@ const fmtMonthYear = (d) => d ? d.toLocaleDateString("en-IN", { month: "short", 
 // Shared by the Spending and Activity charts: four selectable windows, each measured
 // from its start up to right now (so "week" is Mon-through-today, not a fixed 7 days).
 const PERIODS = [["day", "Day"], ["week", "Week"], ["month", "Month"], ["year", "Year"]];
+const LOAN_RELATED = "Loan Related";
 function periodStart(period) {
   const now = new Date();
   if (period === "day") return new Date(now.getFullYear(), now.getMonth(), now.getDate());
@@ -215,7 +223,46 @@ function periodStart(period) {
   if (period === "year") return new Date(now.getFullYear(), 0, 1);
   return new Date(now.getFullYear(), now.getMonth(), 1);
 }
-function inPeriod(dateStr, period) { return new Date(dateStr) >= periodStart(period); }
+// From the start of the current day / week / month (payday-to-payday when `months` says so) / year.
+function inPeriod(dateStr, period, months) {
+  if (period === "month" && months) return !!dateStr && dateStr >= months.range(months.current()).start;
+  return new Date(dateStr) >= periodStart(period);
+}
+// The day / week (Mon–Sun) / month / year containing `anchor`, as inclusive "YYYY-MM-DD" dates.
+// A month is payday to payday or a calendar month, depending on `months` (see lib/months.js).
+function periodRange(period, anchor, months = CALENDAR_MONTHS) {
+  const d = new Date(anchor + "T00:00:00"), y = d.getFullYear(), m = d.getMonth();
+  if (period === "day") return { start: anchor, end: anchor };
+  if (period === "week") { const start = localDay(new Date(y, m, d.getDate() - (d.getDay() + 6) % 7)); return { start, end: addDaysStr(start, 6) }; }
+  if (period === "year") return { start: `${y}-01-01`, end: `${y}-12-31` };
+  return months.range(months.keyOf(anchor));
+}
+// Moves `anchor` back (n < 0) or forward by n days / weeks / months / years.
+function shiftPeriod(period, anchor, n, months = CALENDAR_MONTHS) {
+  if (period === "day") return addDaysStr(anchor, n);
+  if (period === "week") return addDaysStr(anchor, 7 * n);
+  const d = new Date(anchor + "T00:00:00");
+  return period === "year" ? localDay(new Date(d.getFullYear() + n, 0, 1)) : months.range(months.shift(months.keyOf(anchor), n)).start;
+}
+// "Wed, 2 Dec", "23 – 29 Nov", "December · 30 Nov – 30 Dec" (pay month) or "November 2026", "2026".
+// The year is added when it isn't this year, or always when `withYear` is set (for CSV headings).
+function periodName(period, { start, end }, withYear = false, months = CALENDAR_MONTHS) {
+  if (period === "month" && months.pay) {
+    const key = months.keyOf(start), full = months.name(key);
+    const name = withYear || key.slice(0, 4) !== localDay().slice(0, 4) ? full : full.replace(/ \d{4}$/, "");
+    return `${name} · ${months.span(key, withYear)}`;
+  }
+  const fmt = (s, o) => new Date(s + "T00:00:00").toLocaleDateString("en-IN", o);
+  const yr = (s) => (withYear || s.slice(0, 4) !== localDay().slice(0, 4) ? { year: "numeric" } : {});
+  if (period === "day") return fmt(start, { weekday: "short", day: "numeric", month: "short", ...yr(start) });
+  if (period === "week") {
+    const crossesYear = start.slice(0, 4) !== end.slice(0, 4);
+    const startOpts = start.slice(0, 7) === end.slice(0, 7) ? { day: "numeric" } : { day: "numeric", month: "short", ...(crossesYear ? { year: "numeric" } : {}) };
+    return `${fmt(start, startOpts)} – ${fmt(end, { day: "numeric", month: "short", ...yr(end) })}`;
+  }
+  if (period === "year") return start.slice(0, 4);
+  return fmt(start, { month: "long", year: "numeric" });
+}
 const CHART_PALETTE = ["#1F4D46", "#C38A2E", "#C4553D", "#3E8DA0", "#8BA356", "#B5698A", "#7C6650", "#4F6D93", "#D0A86A", "#A59E93"];
 
 /* Avalanche = highest APR first (least total interest). Snowball = smallest balance first (fastest early wins).
@@ -341,6 +388,8 @@ export default function Clearing({ userId }) {
   const [incomes, setIncomes] = useState([]);
   const [celebrate, setCelebrate] = useState(null);
   const [settings, setSettings] = useState({ buffer: 0, budget: 0 });
+  // "This month" everywhere: payday to payday unless switched to calendar months in Settings.
+  const months = useMemo(() => makeMonths({ incomes, mode: settings.monthMode }), [incomes, settings.monthMode]);
   const [notif, setNotif] = useState(typeof Notification !== "undefined" ? Notification.permission : "unsupported");
 
   // Loads the saved blob before anything is allowed to render or autosave. This distinguishes a
@@ -497,7 +546,7 @@ export default function Clearing({ userId }) {
   };
   const plan = settings.plan || {};
   const setPlan = (p) => setSettings(s => ({ ...s, plan: p }));
-  const planResult = useMemo(() => buildSalaryPlan({ plan, oblig, accounts, expenses }), [plan, oblig, accounts, expenses]);
+  const planResult = useMemo(() => buildSalaryPlan({ plan, oblig, accounts, expenses, months }), [plan, oblig, accounts, expenses, months]);
   function logPlan(lines, fromAcc) {
     lines.forEach(l => {
       if (l.kind === "salary") logIncome({ amount: l.amount, source: "Salary", note: "", accountId: fromAcc });
@@ -564,7 +613,7 @@ export default function Clearing({ userId }) {
     const paidOnCards = payments.filter(p => cardIds.has(p.obligId) && p.date >= b.date).reduce((t, p) => t + Math.max(0, (+p.amount || 0) - (+p.coversSpends || 0)), 0);
     setSettings(s => s.baseline && !s.baseline.noCards ? { ...s, baseline: { ...s.baseline, total: Math.max(0, Math.round((+s.baseline.total || 0) - paidOnCards)), noCards: true } } : s);
   }, [ready]);
-  const snapshotInput = useMemo(() => ({ expenses, payments, incomes, oblig, accounts, sourceLabel: incomeSourceLabel, budget: settings.budget, baseline: settings.baseline, ffMonthly: planResult.ffTotal }), [expenses, payments, incomes, oblig, accounts, settings.budget, settings.baseline, planResult.ffTotal]);
+  const snapshotInput = useMemo(() => ({ expenses, payments, incomes, oblig, accounts, sourceLabel: incomeSourceLabel, budget: settings.budget, baseline: settings.baseline, ffMonthly: planResult.ffTotal, months }), [expenses, payments, incomes, oblig, accounts, settings.budget, settings.baseline, planResult.ffTotal, months]);
   const firstEntryDate = useMemo(() => [...expenses, ...incomes, ...payments].map(x => x.date).filter(Boolean).sort()[0] || localDay(), [expenses, incomes, payments]);
   // Day numbers count posts, not calendar days: the next post is your last posted day + 1, so a
   // missed day doesn't break the sequence. Before the first post, it counts from your first entry.
@@ -616,8 +665,8 @@ export default function Clearing({ userId }) {
   const jarReserved = jarAcc ? jarBalance(jarAcc.warChest) : 0;
   const setAside = dueSoon.reduce((s, o) => s + o.amount, 0);
   const safeToSpend = moneyInHand - setAside - jarReserved - (+settings.buffer || 0);
-  const monthKey = localMonth();
-  const monthExp = expenses.filter(e => e.date.slice(0, 7) === monthKey && isEveryday(e));
+  const curMonth = months.range(months.current());
+  const monthExp = expenses.filter(e => e.date >= curMonth.start && e.date <= curMonth.end && isEveryday(e));
   const monthSpend = monthExp.reduce((s, e) => s + (+e.amount || 0), 0);
 
   const debtStrategy = settings.payoffStrategy || "avalanche";
@@ -831,18 +880,18 @@ export default function Clearing({ userId }) {
           <WantsCard wants={wantsList} picks={picks} nextHint={nextWantHint} onOpen={() => setWantsOpen(true)} />
         </div>
       )}
-      {tab === "home" && <Home {...{ moneyInHand, setAside, jarReserved, safeToSpend, settings, setSettings, dueSoon, monthSpend, debtPlan, accounts, logWarChest, investJar, topUpJar, freedMonthly, paydayUnderControl, openFamily, setTab, prioritizeFamily }} />}
-      {tab === "accounts" && <AccountsTab {...{ accounts, setAccounts, incomes, logExpense, logIncome, moneyInHand, payments }} openQuickAdd={(m) => setQuickAdd(m)}
+      {tab === "home" && <Home staleAccounts={accounts.filter(needsCheck)} {...{ moneyInHand, setAside, jarReserved, safeToSpend, settings, setSettings, dueSoon, monthSpend, debtPlan, accounts, logWarChest, investJar, topUpJar, freedMonthly, paydayUnderControl, openFamily, setTab, prioritizeFamily }} />}
+      {tab === "accounts" && <AccountsTab {...{ accounts, setAccounts, incomes, logExpense, logIncome, moneyInHand, payments, months }} openQuickAdd={(m) => setQuickAdd(m)}
         cards={oblig.filter(o => o.isCreditCard && o.status !== "settled")}
         onPayCard={(id, amt, acc, note) => {
           const card = oblig.find(o => o.id === id);
           payDebt(id, amt, acc, note);
           setCelebrate(amt >= (+card?.outstanding || 0) ? `${card.name.trim()} bill paid in full.` : `Paid ${inr(amt)} toward ${card.name.trim()}.`);
         }} />}
-      {tab === "money" && <MoneyTab {...{ expenses, setExpenses, payments, incomes, setIncomes, oblig, setOblig, accounts, setAccounts, settings, setSettings, setTab }} />}
-      {tab === "clear" && <Clear {...{ oblig, setOblig, accounts, setAccounts, payments, setPayments, expenses, planExtra, onCelebrate: setCelebrate, settings, setSettings, safeToSpend }} />}
-      {tab === "clear" && <RepaymentsBreakdown {...{ payments, oblig }} />}
-      {planOpen && <SalaryPlanSheet {...{ plan, setPlan, accounts }} salaryLogged={incomes.some(i => (i.date || "").slice(0, 7) === localMonth() && (i.source === "Salary" || !i.source))} result={planResult} onLog={logPlan} onClose={() => setPlanOpen(false)} />}
+      {tab === "money" && <MoneyTab {...{ expenses, setExpenses, payments, incomes, setIncomes, oblig, setOblig, accounts, setAccounts, settings, setSettings, setTab, months }} />}
+      {tab === "clear" && <Clear {...{ oblig, setOblig, accounts, setAccounts, payments, setPayments, expenses, planExtra, onCelebrate: setCelebrate, settings, setSettings, safeToSpend, months }} />}
+      {tab === "clear" && <RepaymentsBreakdown {...{ payments, oblig, months }} />}
+      {planOpen && <SalaryPlanSheet {...{ plan, setPlan, accounts }} salaryLogged={incomes.some(i => i.date >= curMonth.start && i.date <= curMonth.end && (i.source === "Salary" || !i.source))} result={planResult} onLog={logPlan} onClose={() => setPlanOpen(false)} />}
       {ready && unseenAch.length > 0 && !quickAdd && !planOpen && !wantsOpen && !logDate && (
         <Sheet title="You unlocked a pick 🎉" onClose={markAchSeen}>
           <div className="panel" style={{ display: "grid", gap: 4 }}>
@@ -878,6 +927,8 @@ export default function Clearing({ userId }) {
           reminder={settings.logReminder} onReminder={(on) => setSettings(s => ({ ...s, logReminder: on }))}
           privateDefault={settings.logPrivate2 ?? false} onPrivateChange={(v) => setSettings(s => ({ ...s, logPrivate2: v }))}
           jar={jarForLog}
+          roadStart={settings.roadStart || ""} onRoadStart={(d) => setSettings(s => ({ ...s, roadStart: d }))}
+          customLessons={settings.lessons || []} onAddLesson={(l) => setSettings(s => ({ ...s, lessons: [...(s.lessons || []), l] }))}
           onClose={() => setLogDate(null)} />
       )}
       <div className="tabbar">
@@ -971,7 +1022,7 @@ function JarCard({ wcAccount, accounts, logWarChest, investJar, topUpJar, setTab
   );
 }
 
-function Home({ moneyInHand, setAside, jarReserved = 0, safeToSpend, settings, setSettings, dueSoon, monthSpend, debtPlan, accounts, logWarChest, investJar, topUpJar, freedMonthly, paydayUnderControl, openFamily, setTab, prioritizeFamily }) {
+function Home({ staleAccounts = [], moneyInHand, setAside, jarReserved = 0, safeToSpend, settings, setSettings, dueSoon, monthSpend, debtPlan, accounts, logWarChest, investJar, topUpJar, freedMonthly, paydayUnderControl, openFamily, setTab, prioritizeFamily }) {
   const wcAccount = accounts.find(a => a.warChest?.on);
   return (
     <div style={{ display: "grid", gap: 14 }}>
@@ -991,6 +1042,11 @@ function Home({ moneyInHand, setAside, jarReserved = 0, safeToSpend, settings, s
           {safeToSpend >= 0 ? inr(safeToSpend) : "−" + inr(Math.abs(safeToSpend))}
         </div>
         <div style={{ fontSize: 11.5, color: C.faint, marginTop: 4 }}>Based on money in hand vs. what's due in the next {REMIND_DAYS} days</div>
+        {staleAccounts.length > 0 && (
+          <button className="link" onClick={() => setTab("accounts")} style={{ marginTop: 8, color: C.coral, fontSize: 12.5, fontWeight: 600 }}>
+            <AlertTriangle size={13} /> {staleAccounts.length === 1 ? `${staleAccounts[0].name.trim()} hasn't` : `${staleAccounts.length} accounts haven't`} been checked against your bank in a week. Check before trusting this number →
+          </button>
+        )}
         <div style={{ marginTop: 12, display: "grid", gap: 6, fontSize: 13 }}>
           <Line l="Money in hand" v={inr(moneyInHand)} c={C.text} />
           <Line l={"Due within " + REMIND_DAYS + " days"} v={"− " + inr(setAside)} c={C.amber} />
@@ -1224,7 +1280,7 @@ function MoveForm({ accounts, onMove, onCancel }) {
   );
 }
 
-function Clear({ oblig, setOblig, accounts, setAccounts, payments, setPayments, expenses = [], onCelebrate, settings, setSettings, safeToSpend, planExtra = null }) {
+function Clear({ oblig, setOblig, accounts, setAccounts, payments, setPayments, expenses = [], onCelebrate, settings, setSettings, safeToSpend, planExtra = null, months = CALENDAR_MONTHS }) {
   const [adding, setAdding] = useState(false);
   const [payFor, setPayFor] = useState(null);
   const [settleFor, setSettleFor] = useState(null);
@@ -1350,8 +1406,8 @@ function Clear({ oblig, setOblig, accounts, setAccounts, payments, setPayments, 
   const grandTotal = totalOwed + clearedAll;
   const pctCleared = grandTotal > 0 ? (clearedAll / grandTotal) * 100 : 0;
   const closedCount = oblig.filter(o => o.status === "closed" || o.status === "settled").length;
-  const monthKey = localMonth();
-  const clearedThisMonth = (payments || []).filter(p => p.date.slice(0, 7) === monthKey).reduce((s, p) => s + (+p.amount || 0), 0);
+  const thisMonth = months.range(months.current());
+  const clearedThisMonth = (payments || []).filter(p => p.date >= thisMonth.start && p.date <= thisMonth.end).reduce((s, p) => s + (+p.amount || 0), 0);
   const feeCostDebts = oblig.filter(o => +o.amountTaken > 0 && +o.amountReceived > 0 && +o.amountTaken > +o.amountReceived);
   const totalFeeCost = feeCostDebts.reduce((s, o) => s + (+o.amountTaken - +o.amountReceived), 0);
 
@@ -1783,10 +1839,10 @@ const fmtDay = (d) => { try { return new Date(d + "T00:00:00").toLocaleDateStrin
 const NON_LIVING = ["invest", "account transfer", "loan related"]; // money moved or sent toward debt, not spent on living
 
 // Average everyday spend over the last (up to 3) complete months — the starting guess for the plan.
-function recentLivingAverage(expenses) {
-  const now = new Date();
-  const months = [1, 2, 3].map(k => localMonth(new Date(now.getFullYear(), now.getMonth() - k, 1)));
-  const totals = months.map(m => sum((expenses || []).filter(e => (e.date || "").slice(0, 7) === m && !NON_LIVING.includes((e.cat || "").toLowerCase())), e => e.amount)).filter(t => t > 0);
+function recentLivingAverage(expenses, months = CALENDAR_MONTHS) {
+  const cur = months.current();
+  const ranges = [1, 2, 3].map(k => months.range(months.shift(cur, -k)));
+  const totals = ranges.map(r => sum((expenses || []).filter(e => e.date >= r.start && e.date <= r.end && !NON_LIVING.includes((e.cat || "").toLowerCase())), e => e.amount)).filter(t => t > 0);
   return totals.length ? Math.round(totals.reduce((a, b) => a + b, 0) / totals.length / 100) * 100 : 0;
 }
 
@@ -1853,8 +1909,12 @@ function Pill({ on, onClick, children, color = C.primary }) {
 /* ================================================================================================
    MONEY TAB — spending, repayments and income in one place
    ================================================================================================ */
-function MoneyTab({ expenses, setExpenses, payments, incomes, setIncomes, oblig, setOblig, accounts, setAccounts, settings, setSettings, setTab }) {
-  const [period, setPeriod] = useState("month");
+function MoneyTab({ expenses, setExpenses, payments, incomes, setIncomes, oblig, setOblig, accounts, setAccounts, settings, setSettings, setTab, months = CALENDAR_MONTHS }) {
+  const [period, setPeriodRaw] = useState("month");
+  // Any day inside the period being looked at; the breakdown, the list and the CSV all follow it.
+  const [anchor, setAnchorRaw] = useState(localDay());
+  const [showAllCats, setShowAllCats] = useState(false);
+  const pickRef = useRef(null);
   const [withRepay, setWithRepay] = useState(false);
   const [filter, setFilter] = useState("all"); // all | spent | repay | in
   const [catFilter, setCatFilter] = useState(null);
@@ -1865,40 +1925,62 @@ function MoneyTab({ expenses, setExpenses, payments, incomes, setIncomes, oblig,
   const categories = settings.categories && settings.categories.length ? settings.categories : EXP_CATS;
   const nameOf = (id, list) => ((list || []).find(x => x.id === id) || {}).name || "";
 
-  const monthKey = localMonth();
-  const now = new Date();
-  const lastMonthKey = localMonth(new Date(now.getFullYear(), now.getMonth() - 1, 1));
-  const inMonth = (x, m) => (x.date || "").slice(0, 7) === m;
+  // "This month" runs payday to payday (or by calendar, if switched in Settings).
+  const today = localDay();
+  const curKey = months.keyOf(today);
+  const cur = months.range(curKey), prev = months.range(months.shift(curKey, -1));
+  const inCur = (x) => !!x.date && x.date >= cur.start && x.date <= cur.end;
   // Everyday spending leaves out Loan Related spends (debt money, listed but not counted as living).
-  const monthSpend = sum(expenses.filter(e => inMonth(e, monthKey) && isEveryday(e)), e => e.amount);
-  const monthLoanRelated = sum(expenses.filter(e => inMonth(e, monthKey) && !isEveryday(e)), e => e.amount);
-  const monthRepaid = sum(payments.filter(p => inMonth(p, monthKey)), netPaid);
-  const monthIn = sum(incomes.filter(i => inMonth(i, monthKey)), i => i.amount);
-  const monthOut = monthSpend + monthRepaid + monthLoanRelated;
-  // Compare like with like: this month so far vs the same days of last month.
-  const dayOfMonth = now.getDate();
-  const lastSpend = sum(expenses.filter(e => inMonth(e, lastMonthKey) && +(e.date || "").slice(8, 10) <= dayOfMonth && isEveryday(e)), e => e.amount);
-  const trend = lastSpend > 0 ? Math.round(((monthSpend - lastSpend) / lastSpend) * 100) : null;
+  const monthSpend = sum(expenses.filter(e => inCur(e) && isEveryday(e)), e => e.amount);
+  const monthRepaid = sum(payments.filter(inCur), netPaid);
+  const monthIn = sum(incomes.filter(inCur), i => i.amount);
+  // Compare like with like: this month so far vs the same number of days into last month. Hidden for
+  // the first week, when two or three days of spending can only give a misleading percentage.
+  const daysIn = months.dayIndex(today);
+  const lastSpend = sum(expenses.filter(e => e.date >= prev.start && e.date <= addDaysStr(prev.start, daysIn - 1) && isEveryday(e)), e => e.amount);
+  const trend = daysIn >= 7 && lastSpend > 0 ? Math.round(((monthSpend - lastSpend) / lastSpend) * 100) : null;
   const budget = +settings.budget || 0;
 
-  // Breakdown for the chosen period: spending categories + repayments as one slice.
-  const pExp = expenses.filter(e => inPeriod(e.date, period) && isEveryday(e));
-  const pPaid = sum(payments.filter(p => inPeriod(p.date, period)), netPaid);
-  const pLoanRelated = sum(expenses.filter(e => inPeriod(e.date, period) && !isEveryday(e)), e => e.amount);
+  // The period being looked at (a particular day, week, month or year).
+  const range = periodRange(period, anchor, months);
+  const inRange = (d) => !!d && d >= range.start && d <= range.end;
+  const isCurrent = inRange(today);
+  const relName = period === "day"
+    ? (range.start === today ? "Today" : range.start === addDaysStr(today, -1) ? "Yesterday" : "")
+    : isCurrent ? { week: "This week", month: months.pay ? "" : "This month", year: "This year" }[period] : "";
+  const rangeName = periodName(period, range, false, months);
+  const resetList = () => { setDays(7); setShowAllCats(false); };
+  const setPeriod = (p) => { setPeriodRaw(p); resetList(); };
+  const setAnchor = (d) => { if (d) { setAnchorRaw(d > today ? today : d); resetList(); } };
+  const openPicker = () => {
+    const el = pickRef.current; if (!el) return;
+    try { el.showPicker(); } catch { el.focus(); el.click(); }
+  };
+
+  // Breakdown for the chosen period: spending categories, plus repayments when "Include them" is on.
+  const pExp = expenses.filter(e => inRange(e.date) && isEveryday(e));
+  const pSpend = sum(pExp, e => e.amount);
+  const pPaid = sum(payments.filter(p => inRange(p.date)), netPaid);
+  const pLoanRelated = sum(expenses.filter(e => inRange(e.date) && !isEveryday(e)), e => e.amount);
+  const pIn = sum(incomes.filter(i => inRange(i.date)), i => i.amount);
   const byCat = [
     ...[...new Set(pExp.map(e => e.cat || "Other"))].map(c => ({ c, total: sum(pExp.filter(e => (e.cat || "Other") === c), e => e.amount) })),
     ...(withRepay && pPaid > 0 ? [{ c: "Loan repayments", total: pPaid, isLoan: true }] : []),
-    ...(withRepay && pLoanRelated > 0 ? [{ c: "Loan Related", total: pLoanRelated, isLoan: true }] : []),
+    ...(withRepay && pLoanRelated > 0 ? [{ c: LOAN_RELATED, total: pLoanRelated, isLoan: true }] : []),
   ].filter(x => x.total > 0).sort((a, b) => b.total - a.total).map((x, i) => ({ ...x, color: x.isLoan ? C.violet : CHART_PALETTE[i % CHART_PALETTE.length] }));
   const pTotal = sum(byCat, x => x.total);
+  const pct = (v) => { const p = pTotal > 0 ? (v / pTotal) * 100 : 0; return p > 0 && p < 1 ? "<1" : String(Math.round(p)); };
+  // The Loan Related slice matches every not-everyday spend, whatever its exact spelling.
+  const matchesCat = (it) => !catFilter || (catFilter === LOAN_RELATED ? it.kind === "expense" && !isEveryday(it.item) : it.cat === catFilter);
 
   // Unified list
   const items = [
     ...expenses.map(e => ({ kind: "expense", id: e.id, date: e.date, amount: +e.amount || 0, label: e.cat || "Spending", sub: [e.note, e.cardId ? "💳 " + (nameOf(e.cardId, oblig).trim() || "Credit card") : nameOf(e.accountId, accounts)].filter(Boolean).join(" · "), item: e, cat: e.cat })),
     ...payments.map(p => ({ kind: "repay", id: p.id, date: p.date, amount: +p.amount || 0, label: "Paid " + (nameOf(p.obligId, oblig).trim() || "a debt"), sub: [p.coversSpends ? inr(p.coversSpends) + " of it covers card spends already counted" : "", p.note, nameOf(p.accountId, accounts)].filter(Boolean).join(" · "), item: p, cat: "Loan repayments" })),
     ...incomes.map(i => ({ kind: "income", id: i.id, date: i.date, amount: +i.amount || 0, label: incomeSourceLabel(i), sub: [i.note, nameOf(i.accountId, accounts)].filter(Boolean).join(" · "), item: i })),
-  ].filter(it => filter === "all" || (filter === "spent" && it.kind === "expense") || (filter === "repay" && it.kind === "repay") || (filter === "in" && it.kind === "income"))
-    .filter(it => !catFilter || it.cat === catFilter)
+  ].filter(it => inRange(it.date))
+    .filter(it => filter === "all" || (filter === "spent" && it.kind === "expense") || (filter === "repay" && it.kind === "repay") || (filter === "in" && it.kind === "income"))
+    .filter(matchesCat)
     .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
   const groups = [];
   items.forEach(it => { const g = groups.find(x => x.date === it.date); if (g) g.rows.push(it); else groups.push({ date: it.date, rows: [it] }); });
@@ -1915,27 +1997,32 @@ function MoneyTab({ expenses, setExpenses, payments, incomes, setIncomes, oblig,
     return { via: acc.name.trim(), method: acc.isCash ? "Cash" : "Account" };
   }
 
-  function downloadMonth() {
+  // Downloads everything in the period being looked at: each entry, then totals, spending by
+  // category, how it was paid and (for a current period) card bills still to repay.
+  function downloadPeriod() {
+    const title = periodName(period, range, true, months);
     const rows = [];
     const byVia = {};
     const tally = (v, key, amt) => {
       byVia[v.via] = byVia[v.via] || { via: v.via, method: v.method, spent: 0, repaid: 0, cardBill: 0 };
       byVia[v.via][key] += +amt || 0;
     };
-    expenses.filter(e => inMonth(e, monthKey)).forEach(e => {
+    let cardBills = 0;
+    expenses.filter(e => inRange(e.date)).forEach(e => {
       const v = viaOf(e.accountId, e.cardId);
       rows.push([e.date, e.cardId ? "Spent on card" : "Spent", e.cat || "Other", e.amount, v.via, v.method, e.note || ""]);
       tally(v, "spent", e.amount);
     });
-    payments.filter(p => inMonth(p, monthKey)).forEach(p => {
+    payments.filter(p => inRange(p.date)).forEach(p => {
       const debt = oblig.find(o => o.id === p.obligId);
       const isCard = !!(debt && debt.isCreditCard);
       const v = viaOf(p.accountId);
       const note = [p.note, p.coversSpends ? `${inr(p.coversSpends)} of this pays off card spends already listed` : ""].filter(Boolean).join(" · ");
       rows.push([p.date, isCard ? "Card bill paid" : "Repayment", nameOf(p.obligId, oblig).trim() || "a debt", p.amount, v.via, v.method, note]);
       tally(v, isCard ? "cardBill" : "repaid", p.amount);
+      if (isCard) cardBills += +p.amount || 0;
     });
-    incomes.filter(i => inMonth(i, monthKey)).forEach(i => {
+    incomes.filter(i => inRange(i.date)).forEach(i => {
       const v = viaOf(i.accountId);
       rows.push([i.date, "In", incomeSourceLabel(i), i.amount, v.via, v.method, i.note || ""]);
     });
@@ -1944,15 +2031,33 @@ function MoneyTab({ expenses, setExpenses, payments, incomes, setIncomes, oblig,
     const summary = Object.values(byVia)
       .sort((a, b) => (b.spent + b.repaid + b.cardBill) - (a.spent + a.repaid + a.cardBill))
       .map(s => [s.via, s.method, s.spent, s.repaid, s.cardBill]);
-    const cardsOwed = oblig
+    // Card bills owed are a today figure, so they only belong in a download that includes today.
+    const cardsOwed = !isCurrent ? [] : oblig
       .filter(o => o.isCreditCard && o.status !== "closed" && o.status !== "settled" && (+o.outstanding || 0) > 0)
       .map(o => [o.name.trim(), +o.outstanding || 0, cardDueDate(o, payments) || ""]);
+    const catRows = [...new Set(pExp.map(e => e.cat || "Other"))]
+      .map(c => { const list = pExp.filter(e => (e.cat || "Other") === c); return { c, total: sum(list, e => e.amount), n: list.length }; })
+      .sort((a, b) => b.total - a.total)
+      .map(x => [x.c, x.total, pSpend > 0 ? Math.round((x.total / pSpend) * 1000) / 10 + "%" : "", x.n]);
+    const loanRelatedCount = expenses.filter(e => inRange(e.date) && !isEveryday(e)).length;
 
     const out = [
       ["Date", "Type", "Category / Debt / Source", "Amount", "Paid via (or received in)", "Method", "Note"],
       ...rows,
       [],
-      ["How you paid this month"],
+      [`Totals — ${title}`],
+      ["Everyday spending", pSpend],
+      ...(pLoanRelated > 0 ? [["Loan Related (not everyday spending)", pLoanRelated]] : []),
+      ["Debt repaid (not counting card spends already listed)", pPaid],
+      ...(cardBills > 0 ? [["Card bills paid (those card spends are already in everyday spending)", cardBills]] : []),
+      ["Came in", pIn],
+      [],
+      [`Everyday spending by category — ${title}`],
+      ["Category", "Amount", "Share", "Entries"],
+      ...catRows,
+      ...(pLoanRelated > 0 ? [["Loan Related (not counted above)", pLoanRelated, "", loanRelatedCount]] : []),
+      [],
+      [`How you paid — ${title}`],
       ["Paid via", "Method", "Spent", "Loan repayments", "Card bills paid"],
       ...summary,
       ...(cardsOwed.length ? [
@@ -1965,13 +2070,14 @@ function MoneyTab({ expenses, setExpenses, payments, incomes, setIncomes, oblig,
     ];
     // The leading BOM makes Excel read ₹ and other non-English text correctly.
     const csv = "﻿" + out.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(",")).join("\n");
-    const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" })); a.download = `clearing-${monthKey}.csv`; a.click();
+    const fileKey = period === "day" ? range.start : period === "week" ? `week-of-${range.start}` : period === "year" ? range.start.slice(0, 4) : months.pay ? `pay-month-${months.keyOf(range.start)}` : range.start.slice(0, 7);
+    const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" })); a.download = `clearing-${fileKey}.csv`; a.click();
   }
 
   return (
     <div style={{ display: "grid", gap: 14 }}>
       <div className="card hero">
-        <div className="lbl">This month</div>
+        <div className="lbl">This month{months.pay ? ` · ${months.span(curKey)}` : ""}</div>
         {/* One row per figure — easier to read than three competing totals. */}
         <div style={{ display: "grid", gap: 10, marginTop: 4 }}>
           <div className="row" style={{ justifyContent: "space-between", alignItems: "baseline" }}>
@@ -2007,21 +2113,43 @@ function MoneyTab({ expenses, setExpenses, payments, incomes, setIncomes, oblig,
       </div>
 
       <div className="card">
-        <div className="row" style={{ justifyContent: "space-between", marginBottom: 12, gap: 8, flexWrap: "wrap" }}>
+        <div className="row" style={{ justifyContent: "space-between", marginBottom: 10, gap: 8, flexWrap: "wrap" }}>
           <div className="hd" style={{ fontWeight: 600, fontSize: 16, whiteSpace: "nowrap" }}>Where it went</div>
           <Seg options={PERIODS} value={period} onChange={setPeriod} />
         </div>
-        {byCat.length === 0 ? <Empty>{pPaid > 0 ? "No everyday spending in this period." : "Nothing out in this period yet."}</Empty> : (
+        {/* Step back and forward, or tap the name to jump to any date. */}
+        <div className="row" style={{ justifyContent: "space-between", gap: 6, marginBottom: 4 }}>
+          <button className="ib" onClick={() => setAnchor(shiftPeriod(period, anchor, -1, months))} aria-label={"Previous " + period}><ChevronLeft size={20} /></button>
+          <span style={{ position: "relative", flex: 1, minWidth: 0, textAlign: "center" }}>
+            <button className="link" onClick={openPicker} style={{ justifyContent: "center", width: "100%", color: C.text, fontSize: 14.5 }}>
+              <CalendarDays size={15} color={C.muted} />
+              <span style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{[relName, rangeName].filter(Boolean).join(" · ")}</span>
+            </button>
+            <input ref={pickRef} type="date" max={today} value={anchor} onChange={e => setAnchor(e.target.value)}
+              tabIndex={-1} aria-hidden="true" style={{ position: "absolute", left: "50%", bottom: 0, width: 1, height: 1, opacity: 0, pointerEvents: "none", border: 0, padding: 0 }} />
+          </span>
+          <button className="ib" onClick={() => setAnchor(shiftPeriod(period, anchor, 1, months))} disabled={isCurrent || range.end >= today} aria-label={"Next " + period}
+            style={{ opacity: isCurrent || range.end >= today ? 0.3 : 1 }}><ChevronRight size={20} /></button>
+        </div>
+        <div className="sub" style={{ textAlign: "center", marginBottom: 12 }}>
+          Spent {inr(pSpend)}{pPaid > 0 ? ` · Repaid ${inr(pPaid)}` : ""}{pIn > 0 ? ` · In ${inr(pIn)}` : ""}
+          {!isCurrent && <> · <button className="link" onClick={() => setAnchor(today)}>Back to now</button></>}
+        </div>
+        {byCat.length === 0 ? <Empty>{pPaid > 0 || pLoanRelated > 0 ? "No everyday spending in this period." : "Nothing spent in this period."}</Empty> : (
           <div className="row" style={{ gap: 16, alignItems: "flex-start" }}>
-            <PieChart slices={byCat.map(x => ({ value: x.total, color: x.color }))} size={112} centerLabel={inr(pTotal)} centerSub={PERIODS.find(p => p[0] === period)[1]} />
-            <div style={{ flex: 1, display: "grid", gap: 2 }}>
-              {byCat.slice(0, 8).map(x => (
+            <PieChart slices={byCat.map(x => ({ value: x.total, color: x.color }))} size={112} centerLabel={inr(pTotal)} centerSub={withRepay ? "out" : "spent"} />
+            <div style={{ flex: 1, minWidth: 0, display: "grid", gap: 2 }}>
+              {(showAllCats ? byCat : byCat.slice(0, 8)).map(x => (
                 <button key={x.c} className="legend" onClick={() => { setCatFilter(catFilter === x.c ? null : x.c); if (x.isLoan) setFilter("all"); }} style={catFilter === x.c ? { background: C.surface2 } : undefined}>
-                  <span className="row" style={{ gap: 7 }}><span className="dot" style={{ background: x.color, margin: 0 }} />{x.c}</span>
-                  <span className="num" style={{ fontSize: 13 }}>{(() => { const pc = (x.total / pTotal) * 100; return pc > 0 && pc < 1 ? "<1" : Math.round(pc); })()}%</span>
+                  <span className="row" style={{ gap: 7, minWidth: 0 }}><span className="dot" style={{ background: x.color, margin: 0, flexShrink: 0 }} /><span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{x.c}</span></span>
+                  <span className="num" style={{ fontSize: 13, whiteSpace: "nowrap" }}>{inr(x.total)} <span style={{ color: C.faint }}>· {pct(x.total)}%</span></span>
                 </button>
               ))}
-              {byCat.length > 8 && <div className="sub" style={{ paddingLeft: 8 }}>+ {byCat.length - 8} more</div>}
+              {byCat.length > 8 && (
+                <button className="link" onClick={() => setShowAllCats(v => !v)} style={{ paddingLeft: 8, marginTop: 2 }}>
+                  {showAllCats ? "Show fewer" : `Show all ${byCat.length} categories`}
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -2031,6 +2159,9 @@ function MoneyTab({ expenses, setExpenses, payments, incomes, setIncomes, oblig,
             <button className="link" onClick={() => setWithRepay(v => !v)}>{withRepay ? "Show everyday only" : "Include them"}</button>
           </div>
         )}
+        <div className="row" style={{ justifyContent: "flex-end", marginTop: 12, paddingTop: 10, borderTop: "1px solid " + C.line }}>
+          <button className="link" onClick={downloadPeriod}><Download size={13} /> Download {rangeName} as CSV</button>
+        </div>
       </div>
 
       <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
@@ -2038,7 +2169,7 @@ function MoneyTab({ expenses, setExpenses, payments, incomes, setIncomes, oblig,
         {catFilter && <Pill on onClick={() => setCatFilter(null)} color={C.text}>{catFilter} ✕</Pill>}
       </div>
 
-      {shown.length === 0 ? <div className="card"><Empty>Nothing here yet. Tap + to log something.</Empty></div> : shown.map(g => {
+      {shown.length === 0 ? <div className="card"><Empty>{catFilter ? `No ${catFilter} entries in ${rangeName}.` : isCurrent ? "Nothing logged yet in this period. Tap + to log something." : `Nothing logged in ${rangeName}.`}</Empty></div> : shown.map(g => {
         const out = sum(g.rows.filter(r => r.kind !== "income"), r => r.amount);
         const inn = sum(g.rows.filter(r => r.kind === "income"), r => r.amount);
         return (
@@ -2062,7 +2193,7 @@ function MoneyTab({ expenses, setExpenses, payments, incomes, setIncomes, oblig,
       {groups.length > days && <button className="btn ghost" onClick={() => setDays(d => d + 14)} style={{ justifyContent: "center" }}>Show more</button>}
       <div className="row" style={{ justifyContent: "space-between" }}>
         <button className="link" onClick={() => setManaging(true)}>Manage categories</button>
-        <button className="link" onClick={downloadMonth}><Download size={13} /> This month as CSV</button>
+        <button className="link" onClick={downloadPeriod}><Download size={13} /> {rangeName} as CSV</button>
       </div>
       <div className="foot">Tap any entry to fix it. Repayments open on the Clear tab, where undoing one also restores the debt.</div>
 
@@ -2196,9 +2327,9 @@ function CategoryManager({ categories, expenses, setExpenses, setSettings, onClo
 }
 
 // Repayments by debt type — moved here from the old Activity tab.
-function RepaymentsBreakdown({ payments, oblig }) {
+function RepaymentsBreakdown({ payments, oblig, months = CALENDAR_MONTHS }) {
   const [period, setPeriod] = useState("month");
-  const pp = payments.filter(p => inPeriod(p.date, period));
+  const pp = payments.filter(p => inPeriod(p.date, period, months));
   const total = sum(pp, netPaid);
   const byType = Object.keys(OTYPE).map(t => ({ t, total: sum(pp.filter(p => (oblig.find(o => o.id === p.obligId) || {}).type === t), netPaid) })).filter(x => x.total > 0);
   return (
@@ -2220,7 +2351,7 @@ function RepaymentsBreakdown({ payments, oblig }) {
 /* ================================================================================================
    ACCOUNTS
    ================================================================================================ */
-function AccountsTab({ accounts, setAccounts, incomes, logExpense, logIncome, openQuickAdd, moneyInHand, payments = [], cards = [], onPayCard }) {
+function AccountsTab({ accounts, setAccounts, incomes, logExpense, logIncome, openQuickAdd, moneyInHand, payments = [], cards = [], onPayCard, months = CALENDAR_MONTHS }) {
   const [open, setOpen] = useState(null);      // account id for the detail sheet
   const [mode, setMode] = useState(null);      // 'move' | 'pickUpdate' | 'add'
   const [payCardId, setPayCardId] = useState(null);
@@ -2231,7 +2362,8 @@ function AccountsTab({ accounts, setAccounts, incomes, logExpense, logIncome, op
   const payCard = cards.find(c => c.id === payCardId);
   // Default to the account this card was last paid from.
   const lastPaidFrom = payCard && [...payments].filter(p => p.obligId === payCard.id && p.accountId).sort((a, b) => (a.date < b.date ? 1 : -1))[0]?.accountId;
-  const monthIn = sum(incomes.filter(i => (i.date || "").slice(0, 7) === localMonth()), i => i.amount);
+  const thisMonth = months.range(months.current());
+  const monthIn = sum(incomes.filter(i => i.date >= thisMonth.start && i.date <= thisMonth.end), i => i.amount);
   const byPurpose = Object.keys(PURPOSE).filter(p => p !== "grow").map(p => ({ p, total: sum(accounts.filter(a => a.purpose === p), a => a.balance) }));
   const growing = accounts.filter(isGrow);
   const growNow = sum(growing, a => a.balance), growIn = sum(growing, putIn), growGain = growNow - growIn;
@@ -2303,6 +2435,7 @@ function AccountsTab({ accounts, setAccounts, incomes, logExpense, logIncome, op
                 {a.purpose && <span className="tag" style={{ color: PURPOSE[a.purpose].color, borderColor: PURPOSE[a.purpose].color }}>{PURPOSE[a.purpose].short}</span>}
                 {a.isCash && <span className="tag">💵 Cash</span>}
                 {a.warChest?.on && <span className="tag">{isEngage(a.warChest) ? "Engagement jar" : "Jar"}</span>}
+                {needsCheck(a) && <span className="tag" style={{ color: C.coral, borderColor: C.coral }}>{checkedAgo(a) === null ? "check balance" : `checked ${checkedAgo(a)}d ago`}</span>}
               </div>
             </div>
             <span className="num" style={{ fontSize: 19, color: (+a.balance || 0) < 0 ? C.coral : C.text }}>{(+a.balance || 0) < 0 ? "−" : ""}{inr(Math.abs(+a.balance || 0))}</span>
@@ -2383,7 +2516,7 @@ function AccountSheet({ account: a, startOnUpdate, accounts, setAccounts, logExp
     if (grow) { upd({ balance: target, valuedOn: localDay(), invested: putIn(a) }); setActual(null); return; } // a fund's value moving isn't spending or income
     if (how === "spend" && diff < 0) logExpense({ amount: -diff, cat: "Other", note: "balance correction", accountId: "" });
     if (how === "income" && diff > 0) logIncome({ amount: diff, source: "Other", note: "balance correction", accountId: "" });
-    upd({ balance: target });
+    upd({ balance: target, checkedOn: localDay() });
     setActual(null); setHow("set");
   }
   return (
@@ -2407,7 +2540,13 @@ function AccountSheet({ account: a, startOnUpdate, accounts, setAccounts, logExp
       )}
 
       {actual === null ? (
-        <button className="btn" style={{ justifyContent: "center" }} onClick={() => setActual("")}>{grow ? "Update value" : "Update balance"}</button>
+        <div style={{ display: "grid", gap: 6 }}>
+          <div className="row" style={{ gap: 8 }}>
+            <button className="btn" style={{ flex: 1, justifyContent: "center" }} onClick={() => setActual("")}>{grow ? "Update value" : "Update balance"}</button>
+            {!grow && <button className="btn ghost" style={{ flex: 1, justifyContent: "center" }} onClick={() => upd({ checkedOn: localDay() })}><Check size={16} /> Matches my bank</button>}
+          </div>
+          {!grow && <div className="sub" style={{ textAlign: "center" }}>{checkedText(a)}</div>}
+        </div>
       ) : (
         <div className="panel">
           <span className="lbl">{grow ? `What is ${a.name} worth right now?` : `What does ${a.name} actually have right now?`}</span>
@@ -2504,13 +2643,13 @@ function AccountSheet({ account: a, startOnUpdate, accounts, setAccounts, logExp
 /* ================================================================================================
    SALARY PLAN — splits a salary across dues, living, safety net, F&F snowball and trading
    ================================================================================================ */
-function buildSalaryPlan({ plan, oblig, accounts, expenses }) {
+function buildSalaryPlan({ plan, oblig, accounts, expenses, months }) {
   const salary = +plan.salary || 0;
   const open = oblig.filter(o => o.status !== "closed" && o.status !== "settled" && (+o.outstanding || 0) > 0);
   const monthEnd = localDay(new Date(new Date().getFullYear(), new Date().getMonth() + 1, 0));
   const dues = open.filter(o => +o.monthly > 0 && !notStartedYet(o, monthEnd)).map(o => ({ id: o.id, name: o.name.trim(), amount: Math.min(+o.monthly, +o.outstanding), type: o.type }));
   const duesTotal = sum(dues, d => d.amount);
-  const livingSuggested = recentLivingAverage(expenses);
+  const livingSuggested = recentLivingAverage(expenses, months);
   const living = plan.living !== undefined && plan.living !== "" ? +plan.living : livingSuggested;
   const leftover = salary - duesTotal - living;
   const safetyAcc = accounts.find(a => a.id === plan.safetyAccountId);
@@ -2751,6 +2890,12 @@ function SettingsSheet({ settings, setSettings, notif, askNotif, exportData, imp
         </div>
         <input type="range" min={0} max={10000} step={100} value={Math.min(10000, +settings.buffer || 0)} onChange={e => setSettings(s => ({ ...s, buffer: +e.target.value }))} style={{ width: "100%", accentColor: C.primary, marginTop: 8 }} />
         <div className="sub">Taken off "safe to spend" on Home, so there's always a little left.</div>
+      </div>
+
+      <div>
+        <span className="lbl">How months work</span>
+        <Row on={settings.monthMode !== "calendar"} onClick={() => setSettings(s => ({ ...s, monthMode: s.monthMode === "calendar" ? "payday" : "calendar" }))}>Run months from payday to payday</Row>
+        <div className="sub">On: salary landing on 30 Nov starts "December", and spending, budgets, totals and Money Log posts all count from payday. It uses the last working day of the month, or the date you log a Salary entry near it. Off: calendar months.</div>
       </div>
 
       <div>
