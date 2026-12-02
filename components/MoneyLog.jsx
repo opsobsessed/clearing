@@ -14,8 +14,12 @@ const FONT = "Kalam";
 
 // Spends in these categories are debt-related money going out, not everyday living: they're kept out
 // of everyday spending, the category chart, budgets and no-spend days, but still listed.
-export const NOT_EVERYDAY_CATS = ["loan related"];
-export const isEveryday = (e) => !NOT_EVERYDAY_CATS.includes(String((e && e.cat) || "").trim().toLowerCase());
+// Money moved into investments or between your own accounts: not spending, and never on a post.
+export const PRIVATE_CATS = ["invest", "investment", "investments", "account transfer"];
+export const NOT_EVERYDAY_CATS = ["loan related", ...PRIVATE_CATS];
+const catKey = (e) => String((e && e.cat) || "").trim().toLowerCase();
+export const isEveryday = (e) => !NOT_EVERYDAY_CATS.includes(catKey(e));
+export const isPrivateCat = (e) => PRIVATE_CATS.includes(catKey(e));
 const INK = "#1F2A5C", INK_SOFT = "#4A5680", PAPER = "#FAF6EE", RULE = "#DCE6F2", MARGIN = "#F2B8B8";
 const SLICE_COLORS = ["#E5534B", "#F0923A", "#F5CE47", "#74B85C", "#4A90D9", "#8A6FC4", "#3FB5A8", "#E07BB0", "#A9CB58", "#9A9A9A"];
 const CAT_EMOJI = {
@@ -72,7 +76,7 @@ export function buildSnapshot({ date, expenses, payments, incomes, oblig, source
   const debtName = (id) => ((oblig || []).find(o => o.id === id) || {}).name || "a debt";
   const todayItems = [
     // A Loan Related spend keeps its own label (it isn't necessarily a repayment) but isn't everyday spending.
-    ...(expenses || []).filter(e => e.date === date).map(e => ({ label: e.cat || "Spending", note: e.note || "", amount: +e.amount || 0, cat: e.cat, notEveryday: !isEveryday(e) })),
+    ...(expenses || []).filter(e => e.date === date && !isPrivateCat(e)).map(e => ({ label: e.cat || "Spending", note: e.note || "", amount: +e.amount || 0, cat: e.cat, notEveryday: !isEveryday(e) })),
     ...(payments || []).filter(p => p.date === date && net(p) > 0).map(p => ({ label: "Paid " + debtName(p.obligId).trim(), note: "", amount: net(p), cat: "Loan repayments" })),
   ].sort((a, b) => b.amount - a.amount);
   const monthExp = (expenses || []).filter(e => soFar(e) && isEveryday(e));
@@ -641,7 +645,7 @@ export function buildMonthWrap({ month, today, expenses, payments, incomes, obli
   const mr = months.range(month), pr = months.range(months.shift(month, -1));
   const inMonth = (x) => !!x.date && x.date >= mr.start && x.date <= mr.end;
   const exp = (expenses || []).filter(e => inMonth(e) && isEveryday(e));
-  const loanRelated = (expenses || []).filter(e => inMonth(e) && !isEveryday(e)).reduce((s, e) => s + (+e.amount || 0), 0);
+  const loanRelated = (expenses || []).filter(e => inMonth(e) && !isEveryday(e) && !isPrivateCat(e)).reduce((s, e) => s + (+e.amount || 0), 0);
   const pays = (payments || []).filter(inMonth);
   const loansPaid = pays.reduce((s, p) => s + (+p.amount || 0) - (+p.coversSpends || 0), 0);
   const byCat = {};
@@ -653,18 +657,20 @@ export function buildMonthWrap({ month, today, expenses, payments, incomes, obli
   const bySource = {};
   (incomes || []).filter(inMonth).forEach(i => { const k = sourceLabel(i); bySource[k] = (bySource[k] || 0) + (+i.amount || 0); });
   const sources = Object.entries(bySource).map(([label, value]) => ({ label, value })).filter(x => x.value > 0).sort((a, b) => b.value - a.value);
-  // Same basis as outTotal, for last month.
-  const prevOut = (expenses || []).filter(e => e.date >= pr.start && e.date <= pr.end && isEveryday(e)).reduce((s, e) => s + (+e.amount || 0), 0);
+
   // No-spend days: days so far this month (or the whole month, if it's over) with no everyday spend logged.
   const complete = today > mr.end;
   const lastDate = complete ? mr.end : today < mr.start ? mr.start : today;
   const daysSoFar = Math.round((new Date(lastDate + "T00:00:00") - new Date(mr.start + "T00:00:00")) / 86400000) + 1;
   const noSpend = noSpendBetween(mr.start, lastDate, new Set(exp.map(e => e.date)));
+  // Same basis as outTotal, for the same number of days into last month; hidden for the first week.
+  const prevEnd = complete ? pr.end : (() => { const d = new Date(pr.start + "T00:00:00"); d.setDate(d.getDate() + daysSoFar - 1); return localDate(d); })();
+  const prevOut = (expenses || []).filter(e => e.date >= pr.start && e.date <= prevEnd && isEveryday(e)).reduce((s, e) => s + (+e.amount || 0), 0);
   return {
     month, slices, sources, outTotal, outAll, loansPaid, noSpend, daysSoFar,
     debtsCleared: (oblig || []).filter(o => (o.status === "closed" || o.status === "settled") && inMonth({ date: o.closedAt })).length,
     inTotal: sources.reduce((s, x) => s + x.value, 0),
-    vsLast: prevOut > 0 ? Math.round(((outTotal - prevOut) / prevOut) * 100) : null,
+    vsLast: prevOut > 0 && daysSoFar >= 7 ? Math.round(((outTotal - prevOut) / prevOut) * 100) : null,
     complete,
     title: months.name(month), span: months.pay ? months.span(month, true) : "",
   };
