@@ -212,6 +212,7 @@ const fmtMonthYear = (d) => d ? d.toLocaleDateString("en-IN", { month: "short", 
 // from its start up to right now (so "week" is Mon-through-today, not a fixed 7 days).
 const PERIODS = [["day", "Day"], ["week", "Week"], ["month", "Month"], ["year", "Year"]];
 const LOAN_RELATED = "Loan Related";
+const MONEY_PERIODS = [...PERIODS, ["custom", "Custom"]];
 function periodStart(period) {
   const now = new Date();
   if (period === "day") return new Date(now.getFullYear(), now.getMonth(), now.getDate());
@@ -255,7 +256,8 @@ function periodName(period, { start, end }, withYear = false, months = CALENDAR_
   const fmt = (s, o) => new Date(s + "T00:00:00").toLocaleDateString("en-IN", o);
   const yr = (s) => (withYear || s.slice(0, 4) !== localDay().slice(0, 4) ? { year: "numeric" } : {});
   if (period === "day") return fmt(start, { weekday: "short", day: "numeric", month: "short", ...yr(start) });
-  if (period === "week") {
+  if (period === "week" || period === "custom") {
+    if (start === end) return periodName("day", { start, end }, withYear);
     const crossesYear = start.slice(0, 4) !== end.slice(0, 4);
     const startOpts = start.slice(0, 7) === end.slice(0, 7) ? { day: "numeric" } : { day: "numeric", month: "short", ...(crossesYear ? { year: "numeric" } : {}) };
     return `${fmt(start, startOpts)} – ${fmt(end, { day: "numeric", month: "short", ...yr(end) })}`;
@@ -1913,6 +1915,8 @@ function MoneyTab({ expenses, setExpenses, payments, incomes, setIncomes, oblig,
   const [period, setPeriodRaw] = useState("month");
   // Any day inside the period being looked at; the breakdown, the list and the CSV all follow it.
   const [anchor, setAnchorRaw] = useState(localDay());
+  // From–to dates for "Custom" (any range, e.g. 1–30 Nov whichever way months are counted).
+  const [custom, setCustom] = useState(null);
   const [showAllCats, setShowAllCats] = useState(false);
   const pickRef = useRef(null);
   const [withRepay, setWithRepay] = useState(false);
@@ -1941,16 +1945,32 @@ function MoneyTab({ expenses, setExpenses, payments, incomes, setIncomes, oblig,
   const trend = daysIn >= 7 && lastSpend > 0 ? Math.round(((monthSpend - lastSpend) / lastSpend) * 100) : null;
   const budget = +settings.budget || 0;
 
-  // The period being looked at (a particular day, week, month or year).
-  const range = periodRange(period, anchor, months);
+  // The period being looked at (a particular day, week, month or year, or a custom from–to range).
+  const range = period === "custom" && custom ? custom : periodRange(period, anchor, months);
   const inRange = (d) => !!d && d >= range.start && d <= range.end;
   const isCurrent = inRange(today);
   const relName = period === "day"
     ? (range.start === today ? "Today" : range.start === addDaysStr(today, -1) ? "Yesterday" : "")
-    : isCurrent ? { week: "This week", month: months.pay ? "" : "This month", year: "This year" }[period] : "";
+    : isCurrent ? { week: "This week", month: months.pay ? "" : "This month", year: "This year", custom: "" }[period] : "";
   const rangeName = periodName(period, range, false, months);
   const resetList = () => { setDays(7); setShowAllCats(false); };
-  const setPeriod = (p) => { setPeriodRaw(p); resetList(); };
+  // Switching to Custom starts from whatever range was on screen, so it only needs adjusting.
+  const setPeriod = (p) => { if (p === "custom" && !custom) setCustom({ ...range }); setPeriodRaw(p); resetList(); };
+  const setCustomDate = (which, d) => {
+    if (!d) return;
+    const v = d > today ? today : d;
+    setCustom(c => {
+      const next = { ...(c || range), [which]: v };
+      // Keep From on or before To, whichever one was changed.
+      if (next.start > next.end) { if (which === "start") next.end = v; else next.start = v; }
+      return next;
+    });
+    resetList();
+  };
+  const calMonth = (offset) => {
+    const d = new Date(), first = new Date(d.getFullYear(), d.getMonth() + offset, 1), last = new Date(d.getFullYear(), d.getMonth() + offset + 1, 0);
+    return { start: localDay(first), end: localDay(last) > today ? today : localDay(last) };
+  };
   const setAnchor = (d) => { if (d) { setAnchorRaw(d > today ? today : d); resetList(); } };
   const openPicker = () => {
     const el = pickRef.current; if (!el) return;
@@ -2070,7 +2090,7 @@ function MoneyTab({ expenses, setExpenses, payments, incomes, setIncomes, oblig,
     ];
     // The leading BOM makes Excel read ₹ and other non-English text correctly.
     const csv = "﻿" + out.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(",")).join("\n");
-    const fileKey = period === "day" ? range.start : period === "week" ? `week-of-${range.start}` : period === "year" ? range.start.slice(0, 4) : months.pay ? `pay-month-${months.keyOf(range.start)}` : range.start.slice(0, 7);
+    const fileKey = period === "custom" ? `${range.start}-to-${range.end}` : period === "day" ? range.start : period === "week" ? `week-of-${range.start}` : period === "year" ? range.start.slice(0, 4) : months.pay ? `pay-month-${months.keyOf(range.start)}` : range.start.slice(0, 7);
     const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" })); a.download = `clearing-${fileKey}.csv`; a.click();
   }
 
@@ -2115,9 +2135,24 @@ function MoneyTab({ expenses, setExpenses, payments, incomes, setIncomes, oblig,
       <div className="card">
         <div className="row" style={{ justifyContent: "space-between", marginBottom: 10, gap: 8, flexWrap: "wrap" }}>
           <div className="hd" style={{ fontWeight: 600, fontSize: 16, whiteSpace: "nowrap" }}>Where it went</div>
-          <Seg options={PERIODS} value={period} onChange={setPeriod} />
+          <Seg options={MONEY_PERIODS} value={period} onChange={setPeriod} />
         </div>
-        {/* Step back and forward, or tap the name to jump to any date. */}
+        {period === "custom" ? (
+          <div style={{ display: "grid", gap: 8, marginBottom: 8 }}>
+            <div className="row" style={{ gap: 8 }}>
+              <label style={{ flex: 1 }}><span className="lbl">From</span>
+                <input className="in" type="date" max={today} value={range.start} onChange={e => setCustomDate("start", e.target.value)} /></label>
+              <label style={{ flex: 1 }}><span className="lbl">To</span>
+                <input className="in" type="date" max={today} value={range.end} onChange={e => setCustomDate("end", e.target.value)} /></label>
+            </div>
+            <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+              {[["Last calendar month", calMonth(-1)], ["This calendar month", calMonth(0)], ["Last 30 days", { start: addDaysStr(today, -29), end: today }]].map(([label, r]) => (
+                <Pill key={label} on={range.start === r.start && range.end === r.end} onClick={() => { setCustom(r); resetList(); }}>{label}</Pill>
+              ))}
+            </div>
+          </div>
+        ) : (
+        /* Step back and forward, or tap the name to jump to any date. */
         <div className="row" style={{ justifyContent: "space-between", gap: 6, marginBottom: 4 }}>
           <button className="ib" onClick={() => setAnchor(shiftPeriod(period, anchor, -1, months))} aria-label={"Previous " + period}><ChevronLeft size={20} /></button>
           <span style={{ position: "relative", flex: 1, minWidth: 0, textAlign: "center" }}>
@@ -2131,9 +2166,10 @@ function MoneyTab({ expenses, setExpenses, payments, incomes, setIncomes, oblig,
           <button className="ib" onClick={() => setAnchor(shiftPeriod(period, anchor, 1, months))} disabled={isCurrent || range.end >= today} aria-label={"Next " + period}
             style={{ opacity: isCurrent || range.end >= today ? 0.3 : 1 }}><ChevronRight size={20} /></button>
         </div>
+        )}
         <div className="sub" style={{ textAlign: "center", marginBottom: 12 }}>
           Spent {inr(pSpend)}{pPaid > 0 ? ` · Repaid ${inr(pPaid)}` : ""}{pIn > 0 ? ` · In ${inr(pIn)}` : ""}
-          {!isCurrent && <> · <button className="link" onClick={() => setAnchor(today)}>Back to now</button></>}
+          {!isCurrent && period !== "custom" && <> · <button className="link" onClick={() => setAnchor(today)}>Back to now</button></>}
         </div>
         {byCat.length === 0 ? <Empty>{pPaid > 0 || pLoanRelated > 0 ? "No everyday spending in this period." : "Nothing spent in this period."}</Empty> : (
           <div className="row" style={{ gap: 16, alignItems: "flex-start" }}>
